@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Daily RegTech competitor intel v2.2 -> 7 Slack channels (#sales, #product, #marketing, #hr, #dev, #compliance, #finance).
+"""Daily RegTech competitor intel v2.3 -> 7 Slack channels (#sales, #product, #marketing, #hr, #dev, #compliance, #finance).
 Runs on GitHub Actions (Python 3.13).
 
 Required env vars:
@@ -37,6 +37,12 @@ from dateutil import parser as dateparser
 from google import genai
 from google.genai import types
 
+# Ensure GitHub Actions logs appear in exact chronological order
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(line_buffering=True)
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(line_buffering=True)
+
 # ---------------------------------------------------------------------------
 # Config
 # ---------------------------------------------------------------------------
@@ -64,6 +70,14 @@ MAX_SECTION_CHARS = 2900
 GN_SNIPPET_CHARS = 300
 DIRECT_SNIPPET_CHARS = 650
 
+SLACK_API_HOST = "slack.com"
+HN_API_HOST = "hn.algolia.com"
+ARXIV_RSS_HOST = "rss.arxiv.org"
+GN_HOST = "news.google.com"
+
+_PRIMARY_EXHAUSTED = False
+_MD_LINK_RE = re.compile(r"\[[^\]]*\]\((https?://[^)]+)\)")
+
 BROWSER_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
     "Chrome/124.0 Safari/537.36"
@@ -73,13 +87,6 @@ BROWSER_HEADERS = {
     "Accept": "application/rss+xml, application/atom+xml, application/xml;q=0.9, text/xml;q=0.8, */*;q=0.5",
     "Accept-Language": "en-US,en;q=0.9",
 }
-ARXIV_HEADERS = {
-    "User-Agent": "regtech-intel-digest/2.2 (GitHub Actions; mailto:"
-    + os.environ.get("ARXIV_CONTACT", "noreply@example.com")
-    + ")"
-}
-
-GN_BASE = "https://news.google.com/rss/search?hl=en-US&gl=US&ceid=US:en&q="
 
 GN_QUERIES = [
     '("anti-money laundering" OR AML OR "sanctions screening" OR "adverse media" OR PEP screening) when:2d',
@@ -114,6 +121,7 @@ GN_QUERIES = [
     '("market size" OR "market report" OR forecast OR CAGR) (RegTech OR "identity verification" OR "fraud detection" OR AML) when:2d',
     '(Pakistan OR India OR Nigeria OR Saudi OR UAE OR Singapore OR Indonesia) (fintech OR "digital bank" OR e-KYC OR "central bank") (AML OR KYC OR fraud OR regulation) when:2d',
     '(whitepaper OR report OR survey OR "research finds") (fraud OR AML OR "identity verification" OR deepfake) (percent OR billion OR million) when:2d',
+    'site:justice.gov ("money laundering" OR sanctions OR fraud OR crypto OR AML) when:3d',
 ]
 
 DIRECT_FEEDS = [
@@ -123,9 +131,6 @@ DIRECT_FEEDS = [
     ("RegTech Analyst", "https://www.regtechanalyst.com/feed/", False),
     ("FinTech Global", "https://fintech.global/feed/", False),
     ("TechCrunch Fintech", "https://techcrunch.com/category/fintech/feed/", False),
-    ("Hacker News", "https://hnrss.org/newest?q=KYC", False),
-    ("Hacker News", "https://hnrss.org/newest?q=fraud+detection", False),
-    ("Hacker News", "https://hnrss.org/newest?q=deepfake", False),
     ("The Fintech Times", "https://thefintechtimes.com/feed/", True),
     ("PYMNTS", "https://www.pymnts.com/feed/", True),
     ("Crunchbase News", "https://news.crunchbase.com/feed/", True),
@@ -137,7 +142,6 @@ DIRECT_FEEDS = [
     ("SEC", "https://www.sec.gov/news/pressreleases.rss", True),
     ("FCA", "https://www.fca.org.uk/news/rss.xml", True),
     ("Federal Reserve", "https://www.federalreserve.gov/feeds/press_all.xml", True),
-    ("US DOJ", "https://www.justice.gov/feeds/opa/justice-news.xml", True),
     ("CISA", "https://www.cisa.gov/news.xml", True),
     ("The Hacker News", "https://feeds.feedburner.com/TheHackersNews", True),
     ("Help Net Security", "https://www.helpnetsecurity.com/feed/", True),
@@ -165,19 +169,6 @@ WATCHLIST = re.compile(
     re.I,
 )
 
-ARXIV_BASE = (
-    "https://export.arxiv.org/api/query?sortBy=submittedDate&sortOrder=descending"
-    "&max_results=15&search_query="
-)
-ARXIV_QUERIES = [
-    'all:"money laundering" OR all:"anti-money laundering" OR all:"transaction monitoring"',
-    'all:"deepfake detection" OR all:"face anti-spoofing" OR all:"liveness detection" OR all:"presentation attack"',
-    'all:"fraud detection" AND (cat:cs.LG OR cat:cs.CR OR cat:q-fin.RM)',
-    'all:"identity verification" OR all:"know your customer" OR all:"synthetic identity"',
-    'all:"large language model" AND (all:compliance OR all:"financial crime" OR all:"anti-money laundering")',
-    'all:"graph neural network" AND (all:fraud OR all:"money laundering")',
-]
-ARXIV_RSS_FALLBACK = "https://rss.arxiv.org/rss/cs.CR+cs.LG+cs.CV+cs.CL+q-fin.RM+q-fin.GN"
 ARXIV_KEYWORDS = re.compile(
     r"\b(money laundering|aml|fraud\w*|deepfake\w*|liveness|anti-spoofing|presentation attack\w*|"
     r"know your customer|kyc|synthetic identit\w*|transaction monitoring|financial crime|sanction\w*|"
@@ -312,8 +303,14 @@ for _key, _cfg in CHANNELS.items():
 
 
 # ---------------------------------------------------------------------------
-# State & Text Helpers
+# State, URL & Text Helpers
 # ---------------------------------------------------------------------------
+
+
+def unwrap_url(url: str) -> str:
+    """Strip accidental Markdown [label](url) formatting from any URL string."""
+    cleaned = _MD_LINK_RE.sub(r"\1", (url or "").strip())
+    return cleaned.strip()
 
 
 def gh_warning(title: str, msg: str) -> None:
@@ -365,10 +362,11 @@ def clean_text(raw: str, max_chars: int) -> str:
 
 
 def canonical_url(url: str) -> str:
+    url = unwrap_url(url)
     if not url:
         return ""
     try:
-        parsed = urllib.parse.urlsplit(url.strip())
+        parsed = urllib.parse.urlsplit(url)
         query_pairs = [
             (k, v)
             for k, v in urllib.parse.parse_qsl(parsed.query, keep_blank_values=False)
@@ -383,9 +381,9 @@ def canonical_url(url: str) -> str:
                 "",
             )
         )
-        return cleaned or url.strip()
+        return cleaned or url
     except Exception:
-        return url.strip()
+        return url
 
 
 def title_fingerprint(title: str) -> str:
@@ -443,7 +441,7 @@ def parse_feed_entries(
 
     for entry in getattr(parsed, "entries", []):
         title = clean_text(getattr(entry, "title", ""), 260)
-        link = (getattr(entry, "link", "") or "").strip()
+        link = unwrap_url(getattr(entry, "link", "") or "")
         if not title or not link:
             continue
 
@@ -488,14 +486,15 @@ def parse_feed_entries(
 
 
 def fetch_direct_feed(
-    name: str, url: str, needs_kw: bool, window_h: int
+    name: str, raw_url: str, needs_kw: bool, window_h: int
 ) -> tuple[list[dict[str, Any]], tuple[str, str] | None]:
+    url = unwrap_url(raw_url)
     host = urllib.parse.urlsplit(url).netloc.lower()
     bare_host = host[4:] if host.startswith("www.") else host
     try:
         resp = requests.get(url, headers=BROWSER_HEADERS, timeout=18)
-        if resp.status_code in (401, 403, 406, 429) or resp.status_code >= 500:
-            print(f"[feed-blocked] {name} ({host}) -> HTTP {resp.status_code}", file=sys.stderr)
+        if resp.status_code in (401, 403, 404, 406, 429) or resp.status_code >= 500:
+            print(f"[feed-blocked] {name} ({host}) -> HTTP {resp.status_code}")
             if bare_host not in NO_SITE_FALLBACK_HOSTS:
                 return [], (name, bare_host)
             return [], None
@@ -510,16 +509,18 @@ def fetch_direct_feed(
         )
         return items, None
     except Exception as exc:
-        print(f"[feed-err] {name} ({host}) -> {type(exc).__name__}: {exc}", file=sys.stderr)
+        print(f"[feed-err] {name} ({host}) -> {type(exc).__name__}: {exc}")
         if bare_host not in NO_SITE_FALLBACK_HOSTS:
             return [], (name, bare_host)
         return [], None
 
 
 def fetch_gn_query(query: str, window_h: int, label: str = "Google News") -> list[dict[str, Any]]:
-    url = GN_BASE + urllib.parse.quote(query)
+    gn_url = unwrap_url(
+        f"https://{GN_HOST}/rss/search?hl=en-US&gl=US&ceid=US:en&q=" + urllib.parse.quote(query)
+    )
     try:
-        resp = requests.get(url, headers=BROWSER_HEADERS, timeout=18)
+        resp = requests.get(gn_url, headers=BROWSER_HEADERS, timeout=18)
         resp.raise_for_status()
         return parse_feed_entries(
             resp.content,
@@ -530,61 +531,83 @@ def fetch_gn_query(query: str, window_h: int, label: str = "Google News") -> lis
             needs_kw_filter=False,
         )
     except Exception as exc:
-        print(f"[gn-err] {query[:60]} -> {type(exc).__name__}: {exc}", file=sys.stderr)
+        print(f"[gn-err] {query[:60]} -> {type(exc).__name__}: {exc}")
         return []
 
 
-def fetch_arxiv() -> list[dict[str, Any]]:
-    items: list[dict[str, Any]] = []
-    api_blocked = False
+def fetch_hn_algolia(window_h: int) -> list[dict[str, Any]]:
+    """Fetch Hacker News stories via official Algolia JSON API (replaces unreliable hnrss.org)."""
+    cutoff_ts = int((datetime.now(timezone.utc) - timedelta(hours=window_h)).timestamp())
+    api_url = unwrap_url(f"https://{HN_API_HOST}/api/v1/search_by_date")
+    results: list[dict[str, Any]] = []
 
-    for q in ARXIV_QUERIES:
-        url = ARXIV_BASE + urllib.parse.quote(q)
+    for q in ("KYC", "fraud detection", "deepfake", "anti-money laundering"):
         try:
-            resp = requests.get(url, headers=ARXIV_HEADERS, timeout=20)
-            if resp.status_code in (403, 429):
-                print(
-                    f"[arxiv-api] HTTP {resp.status_code} on export.arxiv.org; switching immediately to rss.arxiv.org",
-                    file=sys.stderr,
-                )
-                api_blocked = True
-                break
-            if resp.status_code == 200 and b"<entry>" in resp.content:
-                items.extend(
-                    parse_feed_entries(
-                        resp.content,
-                        source_name="arXiv",
-                        origin_kind="arxiv",
-                        window_hours=ARXIV_WINDOW_H,
-                        snippet_chars=DIRECT_SNIPPET_CHARS,
-                        needs_kw_filter=False,
-                    )
-                )
-        except Exception as exc:
-            print(f"[arxiv-err] {type(exc).__name__}: {exc}", file=sys.stderr)
-            api_blocked = True
-            break
-        time.sleep(0.4)
-
-    if api_blocked or not items:
-        try:
-            resp = requests.get(ARXIV_RSS_FALLBACK, headers=BROWSER_HEADERS, timeout=25)
-            resp.raise_for_status()
-            rss_items = parse_feed_entries(
-                resp.content,
-                source_name="arXiv",
-                origin_kind="arxiv",
-                window_hours=ARXIV_WINDOW_H,
-                snippet_chars=DIRECT_SNIPPET_CHARS,
-                needs_kw_filter=True,
-                kw_regex=ARXIV_KEYWORDS,
+            resp = requests.get(
+                api_url,
+                params={
+                    "query": q,
+                    "tags": "story",
+                    "numericFilters": f"created_at_i>{cutoff_ts}",
+                    "hitsPerPage": 15,
+                },
+                headers={"User-Agent": BROWSER_UA},
+                timeout=12,
             )
-            print(f"[arxiv-rss] Retrieved {len(rss_items)} matching papers via rss.arxiv.org")
-            items.extend(rss_items)
+            resp.raise_for_status()
+            for hit in resp.json().get("hits", []):
+                title = clean_text(hit.get("title") or "", 260)
+                oid = str(hit.get("objectID") or "")
+                raw_link = hit.get("url") or f"https://news.ycombinator.com/item?id={oid}"
+                link = unwrap_url(raw_link)
+                if not title or not link:
+                    continue
+                dt = None
+                if hit.get("created_at_i"):
+                    dt = datetime.fromtimestamp(int(hit["created_at_i"]), tz=timezone.utc)
+                summary = clean_text(hit.get("story_text") or "", DIRECT_SNIPPET_CHARS)
+                results.append(
+                    {
+                        "title": title,
+                        "url": link,
+                        "c_url": canonical_url(link),
+                        "t_fp": f"title:{title_fingerprint(title)}",
+                        "source": "Hacker News",
+                        "summary": summary,
+                        "published": dt.isoformat() if dt else "",
+                        "dt": dt,
+                        "kind": "direct",
+                        "watchlist_hit": bool(WATCHLIST.search(f"{title} {summary}")),
+                    }
+                )
         except Exception as exc:
-            print(f"[arxiv-fallback-err] {type(exc).__name__}: {exc}", file=sys.stderr)
+            print(f"[hn-err] {q} -> {type(exc).__name__}: {exc}")
+    print(f"[hn-algolia] Retrieved {len(results)} Hacker News stories")
+    return results
 
-    return items
+
+def fetch_arxiv() -> list[dict[str, Any]]:
+    """Fetch arXiv research papers directly from rss.arxiv.org (avoids export.arxiv.org 403)."""
+    rss_url = unwrap_url(
+        f"https://{ARXIV_RSS_HOST}/rss/cs.CR+cs.LG+cs.CV+cs.CL+q-fin.RM+q-fin.GN"
+    )
+    try:
+        resp = requests.get(rss_url, headers=BROWSER_HEADERS, timeout=25)
+        resp.raise_for_status()
+        rss_items = parse_feed_entries(
+            resp.content,
+            source_name="arXiv",
+            origin_kind="arxiv",
+            window_hours=ARXIV_WINDOW_H,
+            snippet_chars=DIRECT_SNIPPET_CHARS,
+            needs_kw_filter=True,
+            kw_regex=ARXIV_KEYWORDS,
+        )
+        print(f"[arxiv-rss] Retrieved {len(rss_items)} matching papers via rss.arxiv.org")
+        return rss_items
+    except Exception as exc:
+        print(f"[arxiv-err] {type(exc).__name__}: {exc}")
+        return []
 
 
 def gather_all_items(active_seen: set[str]) -> list[dict[str, Any]]:
@@ -597,6 +620,7 @@ def gather_all_items(active_seen: set[str]) -> list[dict[str, Any]]:
             for n, u, kw in DIRECT_FEEDS
         ]
         gn_futs = [pool.submit(fetch_gn_query, q, FALLBACK_WINDOW_H) for q in GN_QUERIES]
+        hn_fut = pool.submit(fetch_hn_algolia, FALLBACK_WINDOW_H)
         arxiv_fut = pool.submit(fetch_arxiv)
 
         for fut in as_completed(direct_futs):
@@ -609,6 +633,7 @@ def gather_all_items(active_seen: set[str]) -> list[dict[str, Any]]:
         for fut in as_completed(gn_futs):
             raw_items.extend(fut.result())
 
+        raw_items.extend(hn_fut.result())
         raw_items.extend(arxiv_fut.result())
 
     if blocked_hosts:
@@ -804,7 +829,7 @@ def repair_truncated_json(raw: str, target_channels: list[str]) -> dict[str, lis
 
     total_salvaged = sum(len(v) for v in salvaged.values())
     if total_salvaged > 0:
-        print(f"[json-repair] Salvaged {total_salvaged} items from truncated response", file=sys.stderr)
+        print(f"[json-repair] Salvaged {total_salvaged} items from truncated response")
         return salvaged
 
     raise ValueError("Unable to parse or salvage JSON from Gemini response")
@@ -813,6 +838,7 @@ def repair_truncated_json(raw: str, target_channels: list[str]) -> dict[str, lis
 def call_gemini_batch(
     client: genai.Client, items: list[dict[str, Any]], batch_channels: list[str]
 ) -> dict[str, list[dict[str, Any]]]:
+    global _PRIMARY_EXHAUSTED
     prompt = build_batch_prompt(items, batch_channels)
     config = types.GenerateContentConfig(
         temperature=0.2,
@@ -820,17 +846,26 @@ def call_gemini_batch(
         response_mime_type="application/json",
     )
 
-    attempts: list[tuple[str, int]] = [
-        (GEMINI_MODEL, 10),
-        (GEMINI_MODEL, 20),
-        (GEMINI_MODEL, 35),
-        (GEMINI_FALLBACK_MODEL, 10),
-        (GEMINI_FALLBACK_MODEL, 20),
-    ]
+    attempts: list[tuple[str, int]] = []
+    if not _PRIMARY_EXHAUSTED:
+        attempts.extend([(GEMINI_MODEL, 8), (GEMINI_MODEL, 16)])
+    attempts.extend(
+        [
+            (GEMINI_FALLBACK_MODEL, 6),
+            (GEMINI_FALLBACK_MODEL, 15),
+            (GEMINI_FALLBACK_MODEL, 30),
+        ]
+    )
 
     last_err: Exception | None = None
     label = "+".join(batch_channels)
-    for idx, (model_name, backoff_s) in enumerate(attempts, start=1):
+
+    idx = 0
+    while idx < len(attempts):
+        model_name, backoff_s = attempts[idx]
+        idx += 1
+        if model_name == GEMINI_MODEL and _PRIMARY_EXHAUSTED:
+            continue
         try:
             print(f"[gemini:{label}] Attempt {idx}/{len(attempts)} using {model_name}...")
             resp = client.models.generate_content(
@@ -847,10 +882,13 @@ def call_gemini_batch(
             return data
         except Exception as exc:
             last_err = exc
-            print(
-                f"[gemini-warn:{label}] Attempt {idx} ({model_name}) failed: {type(exc).__name__}: {exc}",
-                file=sys.stderr,
-            )
+            err_str = str(exc)
+            print(f"[gemini-warn:{label}] ({model_name}) failed: {type(exc).__name__}: {err_str[:220]}")
+            # Immediately switch to fallback model without sleeping when primary quota is exhausted
+            if model_name == GEMINI_MODEL and ("429" in err_str or "RESOURCE_EXHAUSTED" in err_str):
+                print(f"[gemini:{label}] Primary quota exhausted; switching directly to {GEMINI_FALLBACK_MODEL}")
+                _PRIMARY_EXHAUSTED = True
+                continue
             if idx < len(attempts):
                 time.sleep(backoff_s)
 
@@ -940,7 +978,7 @@ def slack_api(
     payload: dict[str, Any] | None = None,
     params: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    url = f"[https://slack.com/api/](https://slack.com/api/){method}"
+    url = unwrap_url(f"https://{SLACK_API_HOST}/api/{method}")
     headers = {"Authorization": f"Bearer {token}"}
     if payload is not None:
         headers["Content-Type"] = "application/json; charset=utf-8"
@@ -983,7 +1021,7 @@ def sanitize_slack_text(text: str) -> str:
 
 
 def safe_slack_url(url: str) -> str:
-    return (url or "").strip().replace("<", "%3C").replace(">", "%3E").replace("|", "%7C")
+    return unwrap_url(url).replace("<", "%3C").replace(">", "%3E").replace("|", "%7C")
 
 
 def format_deep_block(ch_key: str, idx: int, item: dict[str, Any]) -> dict[str, Any]:
@@ -1126,7 +1164,7 @@ def post_channel_digest(
 
 
 def main() -> None:
-    print("=== RegTech Competitor Intel v2.2 (7 Channels | High-Link Mode) ===")
+    print("=== RegTech Competitor Intel v2.3 (7 Channels | High-Link Mode) ===")
     print(f"[config] Target channels: {', '.join('#' + k for k in CHANNELS)} | IGNORE_STATE={IGNORE_STATE}")
 
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
@@ -1149,7 +1187,7 @@ def main() -> None:
     digest_by_channel: dict[str, list[dict[str, Any]]] = {}
     for b_idx, batch_channels in enumerate(CHANNEL_BATCHES):
         if b_idx > 0:
-            time.sleep(4)
+            time.sleep(3)
         batch_out = call_gemini_batch(client, items, batch_channels)
         digest_by_channel.update(batch_out)
 
