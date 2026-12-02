@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Daily RegTech competitor intel v2.1 -> 7 Slack channels (#sales, #product, #marketing, #hr, #dev, #compliance, #finance).
+"""Daily RegTech competitor intel v2.2 -> 7 Slack channels (#sales, #product, #marketing, #hr, #dev, #compliance, #finance).
 Runs on GitHub Actions (Python 3.13).
 
 Required env vars:
@@ -74,7 +74,7 @@ BROWSER_HEADERS = {
     "Accept-Language": "en-US,en;q=0.9",
 }
 ARXIV_HEADERS = {
-    "User-Agent": "regtech-intel-digest/2.1 (GitHub Actions; mailto:"
+    "User-Agent": "regtech-intel-digest/2.2 (GitHub Actions; mailto:"
     + os.environ.get("ARXIV_CONTACT", "noreply@example.com")
     + ")"
 }
@@ -100,23 +100,18 @@ GN_QUERIES = [
     '(patent OR "patent granted" OR "new technique") (fraud OR AML OR biometric OR liveness OR KYC OR "identity verification") when:2d',
     '(partners OR partnership OR integrates OR integration OR marketplace) (KYC OR AML OR KYB OR "fraud prevention" OR "identity verification") when:2d',
     '(startup OR stealth OR accelerator OR "Y Combinator" OR "demo day") (RegTech OR "financial crime" OR KYC OR fraud OR identity) when:2d',
-    # ---- hr ----
     '(hires OR appoints OR appointed OR "joins as" OR "names new" OR "chief") (RegTech OR "financial crime" OR "identity verification" OR "fraud prevention" OR AML OR KYC) when:2d',
     '(layoffs OR "job cuts" OR hiring OR "talent war" OR "skills shortage" OR salaries) (compliance OR RegTech OR fintech OR "financial crime" OR "fraud analyst") when:2d',
-    # ---- dev ----
     '("open source" OR open-source OR SDK OR API OR GitHub) (KYC OR AML OR "fraud detection" OR liveness OR deepfake OR "identity verification") when:2d',
     '(vulnerability OR CVE OR breach OR "data breach" OR exploit) (KYC OR "identity verification" OR biometrics OR payments OR fintech) when:2d',
     '("ISO 30107" OR FIDO OR NIST OR C2PA OR "verifiable credentials" OR "digital identity" OR "mobile driving licence") (standard OR guidance OR update OR certification) when:2d',
-    # ---- compliance ----
     '(OFAC OR "sanctions designations" OR "sanctions package" OR "export controls" OR "SDN list") (new OR adds OR announces OR imposes) when:2d',
     '(GDPR OR "data protection" OR "SOC 2" OR "ISO 27001" OR "data residency" OR "biometric data" OR BIPA) (fine OR ruling OR guidance OR enforcement OR law) when:2d',
     '("enforcement action" OR "consent order" OR "civil penalty" OR fined OR settlement) (bank OR fintech OR exchange OR "payment firm") (AML OR "money laundering" OR sanctions OR KYC) when:2d',
-    # ---- finance ----
     '(raises OR raised OR "funding round" OR valuation OR unicorn) (fraud OR "identity verification" OR RegTech OR "financial crime" OR KYC OR AML) when:2d',
     '(acquires OR acquisition OR merger OR "to acquire" OR "takes stake") ("identity verification" OR "fraud prevention" OR "compliance software" OR RegTech OR "AML software") when:2d',
     '(earnings OR revenue OR "quarterly results" OR ARR OR IPO) (Jumio OR Onfido OR Sumsub OR Experian OR LexisNexis OR Mastercard OR Visa OR "Nice Actimize" OR Fiserv OR "Thomson Reuters" OR "Moody\'s") (fraud OR identity OR compliance OR "financial crime") when:2d',
     '("market size" OR "market report" OR forecast OR CAGR) (RegTech OR "identity verification" OR "fraud detection" OR AML) when:2d',
-    # ---- regional + marketing stats ----
     '(Pakistan OR India OR Nigeria OR Saudi OR UAE OR Singapore OR Indonesia) (fintech OR "digital bank" OR e-KYC OR "central bank") (AML OR KYC OR fraud OR regulation) when:2d',
     '(whitepaper OR report OR survey OR "research finds") (fraud OR AML OR "identity verification" OR deepfake) (percent OR billion OR million) when:2d',
 ]
@@ -182,7 +177,7 @@ ARXIV_QUERIES = [
     'all:"large language model" AND (all:compliance OR all:"financial crime" OR all:"anti-money laundering")',
     'all:"graph neural network" AND (all:fraud OR all:"money laundering")',
 ]
-ARXIV_RSS_FALLBACK = "https://rss.arxiv.org/atom/cs.CR+cs.LG+cs.CV+cs.CL+q-fin.RM+q-fin.GN"
+ARXIV_RSS_FALLBACK = "https://rss.arxiv.org/rss/cs.CR+cs.LG+cs.CV+cs.CL+q-fin.RM+q-fin.GN"
 ARXIV_KEYWORDS = re.compile(
     r"\b(money laundering|aml|fraud\w*|deepfake\w*|liveness|anti-spoofing|presentation attack\w*|"
     r"know your customer|kyc|synthetic identit\w*|transaction monitoring|financial crime|sanction\w*|"
@@ -402,10 +397,7 @@ def title_fingerprint(title: str) -> str:
 def is_seen_for_channel(ch_key: str, item: dict[str, Any], active_seen: set[str]) -> bool:
     c_url = item["c_url"]
     t_fp = item["t_fp"]
-    return (
-        f"{ch_key}:{c_url}" in active_seen
-        or f"{ch_key}:{t_fp}" in active_seen
-    )
+    return f"{ch_key}:{c_url}" in active_seen or f"{ch_key}:{t_fp}" in active_seen
 
 
 def parse_entry_dt(entry: Any) -> datetime | None:
@@ -544,14 +536,20 @@ def fetch_gn_query(query: str, window_h: int, label: str = "Google News") -> lis
 
 def fetch_arxiv() -> list[dict[str, Any]]:
     items: list[dict[str, Any]] = []
-    api_ok = False
+    api_blocked = False
 
     for q in ARXIV_QUERIES:
         url = ARXIV_BASE + urllib.parse.quote(q)
         try:
-            resp = requests.get(url, headers=ARXIV_HEADERS, timeout=22)
+            resp = requests.get(url, headers=ARXIV_HEADERS, timeout=20)
+            if resp.status_code in (403, 429):
+                print(
+                    f"[arxiv-api] HTTP {resp.status_code} on export.arxiv.org; switching immediately to rss.arxiv.org",
+                    file=sys.stderr,
+                )
+                api_blocked = True
+                break
             if resp.status_code == 200 and b"<entry>" in resp.content:
-                api_ok = True
                 items.extend(
                     parse_feed_entries(
                         resp.content,
@@ -562,28 +560,27 @@ def fetch_arxiv() -> list[dict[str, Any]]:
                         needs_kw_filter=False,
                     )
                 )
-            else:
-                print(f"[arxiv-api] status={resp.status_code} for query={q[:45]}", file=sys.stderr)
         except Exception as exc:
             print(f"[arxiv-err] {type(exc).__name__}: {exc}", file=sys.stderr)
+            api_blocked = True
+            break
         time.sleep(0.4)
 
-    if not api_ok or not items:
-        print("[arxiv-fallback] Switching to rss.arxiv.org category Atom feed", file=sys.stderr)
+    if api_blocked or not items:
         try:
             resp = requests.get(ARXIV_RSS_FALLBACK, headers=BROWSER_HEADERS, timeout=25)
             resp.raise_for_status()
-            items.extend(
-                parse_feed_entries(
-                    resp.content,
-                    source_name="arXiv",
-                    origin_kind="arxiv",
-                    window_hours=ARXIV_WINDOW_H,
-                    snippet_chars=DIRECT_SNIPPET_CHARS,
-                    needs_kw_filter=True,
-                    kw_regex=ARXIV_KEYWORDS,
-                )
+            rss_items = parse_feed_entries(
+                resp.content,
+                source_name="arXiv",
+                origin_kind="arxiv",
+                window_hours=ARXIV_WINDOW_H,
+                snippet_chars=DIRECT_SNIPPET_CHARS,
+                needs_kw_filter=True,
+                kw_regex=ARXIV_KEYWORDS,
             )
+            print(f"[arxiv-rss] Retrieved {len(rss_items)} matching papers via rss.arxiv.org")
+            items.extend(rss_items)
         except Exception as exc:
             print(f"[arxiv-fallback-err] {type(exc).__name__}: {exc}", file=sys.stderr)
 
@@ -637,7 +634,6 @@ def gather_all_items(active_seen: set[str]) -> list[dict[str, Any]]:
             t_fp = item["t_fp"]
             if c_url in run_seen or t_fp in run_seen:
                 continue
-            # Skip globally only if already posted to at least 4 channels
             posted_ch_count = sum(
                 1 for ck in CHANNELS if is_seen_for_channel(ck, item, active_seen)
             )
@@ -652,7 +648,7 @@ def gather_all_items(active_seen: set[str]) -> list[dict[str, Any]]:
     if len(unique_items) < MIN_POOL_FOR_STRICT_WINDOW:
         print(
             f"[collect] Only {len(unique_items)} items in {NEWS_WINDOW_H}h window; "
-            f"auto-widening to {FALLBACK_WINDOW_H}h window for rich link coverage."
+            f"auto-widening to {FALLBACK_WINDOW_H}h window."
         )
         unique_items = dedupe_pass(FALLBACK_WINDOW_H)
 
@@ -827,8 +823,7 @@ def call_gemini_batch(
     attempts: list[tuple[str, int]] = [
         (GEMINI_MODEL, 10),
         (GEMINI_MODEL, 20),
-        (GEMINI_MODEL, 40),
-        (GEMINI_MODEL, 60),
+        (GEMINI_MODEL, 35),
         (GEMINI_FALLBACK_MODEL, 10),
         (GEMINI_FALLBACK_MODEL, 20),
     ]
@@ -868,7 +863,6 @@ def hydrate_and_topup_channel(
     items: list[dict[str, Any]],
     active_seen: set[str],
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
-    """Map Gemini integer IDs -> real URLs, filter per-channel seen, and top up radar links."""
     cfg = CHANNELS[ch_key]
     deep_items: list[dict[str, Any]] = []
     radar_items: list[dict[str, Any]] = []
@@ -909,7 +903,6 @@ def hydrate_and_topup_channel(
             used_ids.add(item_id)
             used_items_ref.append(src_item)
 
-    # Top up radar links deterministically from keyword-matched pool if below target
     if len(radar_items) < TARGET_RADAR_PER_CHANNEL:
         fb_re: re.Pattern[str] = cfg["fallback_kw"]
         for src_item in items:
@@ -1133,7 +1126,7 @@ def post_channel_digest(
 
 
 def main() -> None:
-    print("=== RegTech Competitor Intel v2.1 (7 Channels | High-Link Mode) ===")
+    print("=== RegTech Competitor Intel v2.2 (7 Channels | High-Link Mode) ===")
     print(f"[config] Target channels: {', '.join('#' + k for k in CHANNELS)} | IGNORE_STATE={IGNORE_STATE}")
 
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
