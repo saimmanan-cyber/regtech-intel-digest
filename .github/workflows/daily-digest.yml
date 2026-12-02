@@ -1,50 +1,54 @@
-name: Daily RegTech Digest
+name: Daily RegTech Competitor Intel
 
 on:
   schedule:
-    - cron: '0 3 * * *'   # 03:00 UTC = 08:00 Asia/Karachi
+    # 08:00 Asia/Karachi (PKT = UTC+5)
+    - cron: "0 3 * * *"
   workflow_dispatch:
 
 permissions:
   contents: write
 
-concurrency:
-  group: daily-digest
-  cancel-in-progress: false
-
 jobs:
-  digest:
+  run-digest:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v7
+    timeout-minutes: 15
 
-      - name: Set up Python
-        uses: actions/setup-python@v7
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
         with:
-          python-version: '3.13'
-          cache: 'pip'
+          python-version: "3.13"
+          cache: "pip"
 
       - name: Install dependencies
         run: pip install -r requirements.txt
 
-      - name: Run digest
+      - name: Run RegTech Intel Digest
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          GEMINI_MODEL: ${{ vars.GEMINI_MODEL || 'gemini-3.8-flash' }}
+          GEMINI_FALLBACK_MODEL: ${{ vars.GEMINI_FALLBACK_MODEL || 'gemini-3.5-flash-lite' }}
+          SLACK_CHANNEL_SALES: ${{ vars.SLACK_CHANNEL_SALES || 'sales' }}
+          SLACK_CHANNEL_PRODUCT: ${{ vars.SLACK_CHANNEL_PRODUCT || 'product' }}
+          SLACK_CHANNEL_MARKETING: ${{ vars.SLACK_CHANNEL_MARKETING || 'marketing' }}
+          SLACK_CHANNEL_HR: ${{ vars.SLACK_CHANNEL_HR || 'hr' }}
+          SLACK_CHANNEL_DEV: ${{ vars.SLACK_CHANNEL_DEV || 'dev' }}
+          SLACK_CHANNEL_COMPLIANCE: ${{ vars.SLACK_CHANNEL_COMPLIANCE || 'compliance' }}
+          SLACK_CHANNEL_FINANCE: ${{ vars.SLACK_CHANNEL_FINANCE || 'finance' }}
+          ARXIV_CONTACT: ${{ vars.ARXIV_CONTACT || 'noreply@example.com' }}
         run: python digest.py
 
       - name: Commit updated state.json
-        if: ${{ !cancelled() }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          if git diff --quiet -- state.json; then
-            echo "state.json unchanged, nothing to commit"
-          else
-            git add state.json
+          git add state.json
+          if ! git diff --staged --quiet; then
             git commit -m "chore: update state.json [skip ci]"
-            git pull --rebase origin "${GITHUB_REF_NAME}"
             git push
           fi
