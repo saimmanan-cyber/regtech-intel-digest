@@ -1,0 +1,31 @@
+{
+  "seen_urls": [],
+  "watchlist": [
+    { "topic": "Sumsub", "last_seen_url": "", "last_updated": "" },
+    { "topic": "ComplyAdvantage", "last_seen_url": "", "last_updated": "" },
+    { "topic": "Shufti Pro", "last_seen_url": "", "last_updated": "" },
+    { "topic": "Onfido Entrust", "last_seen_url": "", "last_updated": "" },
+    { "topic": "Jumio", "last_seen_url": "", "last_updated": "" },
+    { "topic": "Veriff", "last_seen_url": "", "last_updated": "" },
+    { "topic": "Napier AI", "last_seen_url": "", "last_updated": "" },
+    { "topic": "Hawk AI", "last_seen_url": "", "last_updated": "" },
+    { "topic": "Feedzai", "last_seen_url": "", "last_updated": "" },
+    { "topic": "Featurespace Visa", "last_seen_url": "", "last_updated": "" },
+    { "topic": "Unit21", "last_seen_url": "", "last_updated": "" },
+    { "topic": "Flagright", "last_seen_url": "", "last_updated": "" },
+    { "topic": "Sardine fraud", "last_seen_url": "", "last_updated": "" },
+    { "topic": "Persona identity verification", "last_seen_url": "", "last_updated": "" },
+    { "topic": "iProov", "last_seen_url": "", "last_updated": "" },
+    { "topic": "LexisNexis Risk Solutions", "last_seen_url": "", "last_updated": "" },
+    { "topic": "Dow Jones Risk & Compliance", "last_seen_url": "", "last_updated": "" },
+    { "topic": "AiPrise", "last_seen_url": "", "last_updated": "" },
+    { "topic": "EU AMLA anti-money laundering authority", "last_seen_url": "", "last_updated": "" },
+    { "topic": "FATF grey list", "last_seen_url": "", "last_updated": "" },
+    { "topic": "FinCEN beneficial ownership rule", "last_seen_url": "", "last_updated": "" },
+    { "topic": "State Bank of Pakistan AML", "last_seen_url": "", "last_updated": "" },
+    { "topic": "UAE CBUAE AML sanctions", "last_seen_url": "", "last_updated": "" },
+    { "topic": "deepfake injection attack KYC", "last_seen_url": "", "last_updated": "" },
+    { "topic": "UK APP fraud reimbursement PSR", "last_seen_url": "", "last_updated": "" },
+    { "topic": "FATF travel rule crypto", "last_seen_url": "", "last_updated": "" }
+  ]
+}
