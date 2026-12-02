@@ -1,19 +1,22 @@
 #!/usr/bin/env python3
-"""Daily RegTech competitor intel -> 7 Slack channels
-(#sales, #product, #marketing, #hr, #dev, #compliance, #finance).
+"""Daily RegTech competitor intel -> 7 Slack channels (#sales, #product, #marketing, #hr, #dev, #compliance, #finance).
+Runs on GitHub Actions (Python 3.13).
 
-Runs on GitHub Actions (Python 3.13). Required env vars:
-    GEMINI_API_KEY, SLACK_BOT_TOKEN
+Required env vars:
+  GEMINI_API_KEY
+  SLACK_BOT_TOKEN
+
 Optional env vars:
-    GEMINI_MODEL           primary model   (default: gemini-3.8-flash)
-    GEMINI_FALLBACK_MODEL  fallback model  (default: gemini-3.5-flash-lite)
-    SLACK_CHANNEL_<NAME>   channel name or ID override, e.g. SLACK_CHANNEL_SALES
-    ARXIV_CONTACT          e-mail added to the arXiv User-Agent (recommended)
+  GEMINI_MODEL           primary model   (default: gemini-3.8-flash)
+  GEMINI_FALLBACK_MODEL  fallback model  (default: gemini-3.5-flash-lite)
+  SLACK_CHANNEL_<NAME>   channel name or ID override, e.g. SLACK_CHANNEL_SALES
+  ARXIV_CONTACT          e-mail added to the arXiv User-Agent (recommended)
 """
 
 from __future__ import annotations
 
 import calendar
+import hashlib
 import html
 import json
 import os
@@ -21,8 +24,8 @@ import re
 import sys
 import time
 import urllib.parse
-from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -33,9 +36,10 @@ from dateutil import parser as dateparser
 from google import genai
 from google.genai import types
 
-# --------------------------------------------------------------------------- #
+# ---------------------------------------------------------------------------
 # Config
-# --------------------------------------------------------------------------- #
+# ---------------------------------------------------------------------------
+
 STATE_FILE = Path(__file__).with_name("state.json")
 TZ = ZoneInfo("Asia/Karachi")
 
@@ -70,7 +74,6 @@ ARXIV_HEADERS = {
 
 GN_BASE = "https://news.google.com/rss/search?hl=en-US&gl=US&ceid=US:en&q="
 
-# The 18 original queries + 15 new ones aimed at hr / dev / compliance / finance / marketing
 GN_QUERIES = [
     '("anti-money laundering" OR AML OR "sanctions screening" OR "adverse media" OR PEP screening) when:1d',
     '("transaction monitoring" OR "payment fraud" OR "APP fraud" OR "money mule" OR "fraud detection") when:1d',
@@ -83,36 +86,35 @@ GN_QUERIES = [
     '("crypto AML" OR "travel rule" OR VASP OR stablecoin) (compliance OR AML OR sanctions) when:1d',
     '("State Bank of Pakistan" OR SBP OR SECP OR CBUAE OR SAMA OR "Central Bank of Bahrain" OR VARA OR DFSA OR ADGM) (AML OR KYC OR fraud OR fintech) when:1d',
     '("EU AMLA" OR AMLR OR "AI Act" OR eIDAS OR "EUDI wallet" OR "Payment Services Regulation" OR "Online Safety Act") when:1d',
-    '("synthetic identity" OR "injection attack" OR "account takeover" OR "authorised push payment" OR "scam" ) (bank OR fintech) (AI OR deepfake) when:1d',
+    '("synthetic identity" OR "injection attack" OR "account takeover" OR "authorised push payment" OR "scam") (bank OR fintech) (AI OR deepfake) when:1d',
     '(launches OR unveils OR introduces OR "rolls out" OR debuts) (AML OR KYC OR KYB OR "transaction monitoring" OR "fraud detection" OR "identity verification" OR "deepfake detection" OR "sanctions screening") when:1d',
     '("AI agent" OR "agentic AI" OR copilot) (compliance OR AML OR KYC OR "financial crime" OR fraud OR investigations) when:1d',
     '(founder OR CEO OR CTO OR "chief product officer" OR "head of financial crime" OR researcher) (AML OR RegTech OR "financial crime" OR KYC OR deepfake) (builds OR launches OR "new feature" OR interview OR patent) when:1d',
     '(patent OR "patent granted" OR "new technique") (fraud OR AML OR biometric OR liveness OR KYC OR "identity verification") when:1d',
     '(partners OR partnership OR integrates OR integration OR marketplace) (KYC OR AML OR KYB OR "fraud prevention" OR "identity verification") when:1d',
     '(startup OR stealth OR accelerator OR "Y Combinator" OR "demo day") (RegTech OR "financial crime" OR KYC OR fraud OR identity) when:1d',
-    # ---- new: hr ----
+    # ---- hr ----
     '(hires OR appoints OR appointed OR "joins as" OR "names new" OR "chief") (RegTech OR "financial crime" OR "identity verification" OR "fraud prevention" OR AML OR KYC) when:1d',
     '(layoffs OR "job cuts" OR hiring OR "talent war" OR "skills shortage" OR salaries) (compliance OR RegTech OR fintech OR "financial crime" OR "fraud analyst") when:1d',
-    # ---- new: dev ----
+    # ---- dev ----
     '("open source" OR open-source OR SDK OR API OR GitHub) (KYC OR AML OR "fraud detection" OR liveness OR deepfake OR "identity verification") when:1d',
     '(vulnerability OR CVE OR breach OR "data breach" OR exploit) (KYC OR "identity verification" OR biometrics OR payments OR fintech) when:1d',
     '("ISO 30107" OR FIDO OR NIST OR C2PA OR "verifiable credentials" OR "digital identity" OR "mobile driving licence") (standard OR guidance OR update OR certification) when:1d',
-    # ---- new: compliance ----
+    # ---- compliance ----
     '(OFAC OR "sanctions designations" OR "sanctions package" OR "export controls" OR "SDN list") (new OR adds OR announces OR imposes) when:1d',
     '(GDPR OR "data protection" OR "SOC 2" OR "ISO 27001" OR "data residency" OR "biometric data" OR BIPA) (fine OR ruling OR guidance OR enforcement OR law) when:1d',
     '("enforcement action" OR "consent order" OR "civil penalty" OR fined OR settlement) (bank OR fintech OR exchange OR "payment firm") (AML OR "money laundering" OR sanctions OR KYC) when:1d',
-    # ---- new: finance ----
+    # ---- finance ----
     '(raises OR raised OR "funding round" OR valuation OR unicorn) (fraud OR "identity verification" OR RegTech OR "financial crime" OR KYC OR AML) when:1d',
     '(acquires OR acquisition OR merger OR "to acquire" OR "takes stake") ("identity verification" OR "fraud prevention" OR "compliance software" OR RegTech OR "AML software") when:1d',
     '(earnings OR revenue OR "quarterly results" OR ARR OR IPO) (Jumio OR Onfido OR Sumsub OR Experian OR LexisNexis OR Mastercard OR Visa OR "Nice Actimize" OR Fiserv OR "Thomson Reuters" OR "Moody\'s") (fraud OR identity OR compliance OR "financial crime") when:1d',
     '("market size" OR "market report" OR forecast OR CAGR) (RegTech OR "identity verification" OR "fraud detection" OR AML) when:1d',
-    # ---- new: regional + marketing stats ----
+    # ---- regional + marketing stats ----
     '(Pakistan OR India OR Nigeria OR Saudi OR UAE OR Singapore OR Indonesia) (fintech OR "digital bank" OR e-KYC OR "central bank") (AML OR KYC OR fraud OR regulation) when:1d',
     '(whitepaper OR report OR survey OR "research finds") (fraud OR AML OR "identity verification" OR deepfake) (percent OR billion OR million) when:1d',
 ]
 
 # (name, url, needs_keyword_filter)
-# The first 9 are the original direct feeds; the rest are new. Broad feeds are keyword-filtered.
 DIRECT_FEEDS = [
     ("Finextra", "https://www.finextra.com/rss/headlines.aspx", False),
     ("Biometric Update", "https://www.biometricupdate.com/feed", False),
@@ -142,7 +144,8 @@ DIRECT_FEEDS = [
     ("GitHub Blog", "https://github.blog/feed/", True),
     ("Dawn Business", "https://www.dawn.com/feeds/business", True),
 ]
-NO_SITE_FALLBACK_HOSTS = {"hnrss.org", "export.arxiv.org", "rss.arxiv.org"}
+
+NO_SITE_FALLBACK_HOSTS = {"hnrss.org", "export.arxiv.org", "rss.arxiv.org", "feeds.feedburner.com"}
 
 KEYWORDS = re.compile(
     r"\b(aml|anti-money|money laundering|laundering|sanction\w*|kyc|kyb|know your|fraud\w*|scam\w*|"
@@ -150,6 +153,14 @@ KEYWORDS = re.compile(
     r"terror\w* financ\w*|ofac|fincen|fatf|bribery|corruption|breach\w*|vulnerabilit\w*|ransomware|"
     r"phishing|authenticat\w*|fintech|crypto\w*|stablecoin\w*|hiring|layoffs?|talent|raises?|funding|"
     r"acquir\w*|acquisition|open[- ]source|payments?|bank\w*)\b",
+    re.I,
+)
+
+WATCHLIST = re.compile(
+    r"\b(sumsub|shufti|onfido|jumio|complyadvantage|napier ai|veriff|persona|aiprise|alloy|sardine|"
+    r"hawk ai|feedzai|featurespace|unit21|flagright|seon|moody'?s|lexisnexis|dow jones|refinitiv|"
+    r"world-check|iproov|incode|au10tix|nice actimize|experian|fatf|fincen|ofac|fca|mas|austrac|"
+    r"fintrac|state bank of pakistan|secp|cbuae|sama|vara|dfsa|adgm|amla)\b",
     re.I,
 )
 
@@ -165,7 +176,6 @@ ARXIV_QUERIES = [
     'all:"large language model" AND (all:compliance OR all:"financial crime" OR all:"anti-money laundering")',
     'all:"graph neural network" AND (all:fraud OR all:"money laundering")',
 ]
-# Fallback when the arXiv API blocks the runner: category RSS + keyword filter
 ARXIV_RSS_FALLBACK = "https://rss.arxiv.org/atom/cs.CR+cs.LG+cs.CV+cs.CL+q-fin.RM+q-fin.GN"
 ARXIV_KEYWORDS = re.compile(
     r"\b(money laundering|aml|fraud\w*|deepfake\w*|liveness|anti-spoofing|presentation attack\w*|"
@@ -176,7 +186,6 @@ ARXIV_KEYWORDS = re.compile(
 
 PRODUCTS = ["AML Watcher", "Transaction Watcher", "The KYB", "Facia"]
 
-# Each channel: Slack name, title, item types, and 3 content fields (key, emoji, label, schema hint)
 CHANNELS: dict[str, dict[str, Any]] = {
     "sales": {
         "title": "💼 Sales Intel",
@@ -285,658 +294,723 @@ CHANNELS: dict[str, dict[str, Any]] = {
         ],
     },
 }
+
 for _key, _cfg in CHANNELS.items():
     _cfg["env"] = f"SLACK_CHANNEL_{_key.upper()}"
     _cfg["default"] = _key
 
 
-def _schema_example() -> str:
-    out: dict[str, Any] = {"market_pulse": "1 punchy sentence on today's biggest theme (max 25 words)"}
-    for key, cfg in CHANNELS.items():
-        item: dict[str, Any] = {
-            "type": "|".join(cfg["types"]),
-            "entity": "company, regulator, lab or theme",
-            "product": "AML Watcher|Transaction Watcher|The KYB|Facia|All",
-            "priority": "high|medium",
-            "is_update": False,
-            "headline": "max 12 words",
-        }
-        for fkey, _e, _l, desc in cfg["fields"]:
-            item[fkey] = desc
-        item["region"] = "Global|US|Europe|UK|GCC|Pakistan|South Asia|Asia-Pacific|Africa|LatAm"
-        item["id"] = 12
-        out[key] = [item]
-    return json.dumps(out, indent=2, ensure_ascii=False)
+# ---------------------------------------------------------------------------
+# State & Text Helpers
+# ---------------------------------------------------------------------------
 
 
-# --------------------------------------------------------------------------- #
-# Gemini prompt
-# --------------------------------------------------------------------------- #
-def build_system_prompt() -> str:
-    guides = "\n".join(f"- {k}: {c['guide']}" for k, c in CHANNELS.items())
-    empty = {"market_pulse": "", **{k: [] for k in CHANNELS}}
-    return f"""You are the Chief Product & Competitive Intelligence Analyst for our 4 internal RegTech products:
-- AML Watcher (sanctions, PEP, adverse media screening)
-- Transaction Watcher (real-time transaction monitoring and fraud)
-- The KYB (business verification & UBO discovery)
-- Facia (biometric liveness & deepfake detection)
-
-Mission: from the last 24 hours of source items, extract everything useful and split it across 7 internal Slack channels: {", ".join(CHANNELS)}. Each team must be able to act on the digest without opening a single link.
-
-Rules:
-- Never report news about our own 4 products.
-- Ignore SEO blogs, listicles, old news and duplicates. Never invent facts, numbers, people or names. Name a person only when the source item names them. Use only details that appear in the source line (title, snippet, date, domain).
-- Surface BOTH known rivals and newly discovered or unlisted companies, startups, labs and open-source projects.
-- When several items cover the same story, merge them into one item and use the best source id (prefer official, regulator and primary sources).
-- ZERO-CLICK RULE: make every item self-contained and information-rich. Pack in every concrete detail the source gives: exact numbers, funding/fine amounts, valuations, investors, deadlines, jurisdictions, names, product names, technical mechanics. Use the full word allowance of each field; do not write vague one-liners. Where the source is thin, state only what it supports and still make the action field concrete.
-- Coverage: the input has hundreds of items. Aim for 6-{MAX_PER_CHANNEL} items per channel whenever the input supports it, best first. Return fewer only when the input truly has nothing relevant for that channel.
-- The same story may appear in several channels only if each channel gets a genuinely different angle.
-- is_update is true only for a new development on a tracked or ongoing story (items marked [UPDATE]).
-- id is the number from the [#id] of the source item. Never write URLs.
-- Write everything in English only. Respect the max word hints.
-
-Channel guide:
-{guides}
-
-Output ONLY valid JSON (no markdown fences) with exactly this schema:
-{_schema_example()}
-If nothing is relevant, return {json.dumps(empty)}"""
-
-
-# --------------------------------------------------------------------------- #
-# Helpers
-# --------------------------------------------------------------------------- #
-def log(msg: str) -> None:
-    print(msg, flush=True)
-
-
-def now_utc() -> datetime:
-    return datetime.now(timezone.utc)
-
-
-def load_state() -> dict[str, Any]:
+def load_state() -> list[str]:
+    """Load previously seen item keys from state.json, tolerating legacy shapes."""
+    if not STATE_FILE.exists():
+        return []
     try:
-        state = json.loads(STATE_FILE.read_text(encoding="utf-8"))
-    except (FileNotFoundError, json.JSONDecodeError) as exc:
-        log(f"WARN: could not read state.json ({exc}); starting empty")
-        state = {}
-    state.setdefault("seen_urls", [])
-    state.setdefault("watchlist", [])
-    return state
+        data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        if isinstance(data, list):
+            return [str(x) for x in data]
+        if isinstance(data, dict):
+            for k in ("seen", "seen_ids", "seen_urls", "urls"):
+                if isinstance(data.get(k), list):
+                    return [str(x) for x in data[k]]
+    except Exception as exc:
+        print(f"[warn] Failed to parse {STATE_FILE}: {exc}", file=sys.stderr)
+    return []
 
 
-def save_state(state: dict[str, Any]) -> None:
-    state["seen_urls"] = state["seen_urls"][-MAX_SEEN:]
-    STATE_FILE.write_text(json.dumps(state, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-
-
-def strip_html(text: str) -> str:
-    text = re.sub(r"<[^>]+>", " ", text or "")
-    text = html.unescape(text)
-    return re.sub(r"\s+", " ", text).strip()
-
-
-def entry_datetime(entry: Any) -> datetime | None:
-    for key in ("published_parsed", "updated_parsed"):
-        parsed = entry.get(key)
-        if parsed:
-            try:
-                return datetime.fromtimestamp(calendar.timegm(parsed), tz=timezone.utc)
-            except (OverflowError, ValueError):
-                pass
-    for key in ("published", "updated"):
-        raw = entry.get(key)
-        if raw:
-            try:
-                dt = dateparser.parse(raw)
-                if dt.tzinfo is None:
-                    dt = dt.replace(tzinfo=timezone.utc)
-                return dt.astimezone(timezone.utc)
-            except (ValueError, OverflowError):
-                pass
-    return None
-
-
-def entry_text(entry: Any) -> str:
-    """Longest useful body text: full content:encoded if present, else summary."""
-    best = ""
-    for c in entry.get("content") or []:
-        best = max(best, c.get("value") or "", key=len)
-    best = max(best, entry.get("summary") or entry.get("description") or "", key=len)
-    return strip_html(best)
-
-
-def fetch_feed(
-    url: str,
-    retries: int = 2,
-    snippet_chars: int = GN_SNIPPET_CHARS,
-    headers: dict[str, str] | None = None,
-    timeout: int = 30,
-) -> list[dict[str, Any]] | None:
-    """Download one RSS/Atom feed. Returns entries, [] if empty, or None if the download failed."""
-    for attempt in range(retries + 1):
-        try:
-            resp = requests.get(url, headers=headers or BROWSER_HEADERS, timeout=timeout)
-            resp.raise_for_status()
-            parsed = feedparser.parse(resp.content)
-            out = []
-            for e in parsed.entries:
-                link = (e.get("link") or "").strip()
-                title = strip_html(e.get("title") or "")
-                if not link or not title:
-                    continue
-                snippet = entry_text(e)
-                if snippet.lower().startswith(title.lower()[:30]):
-                    snippet = ""  # Google News repeats the title as its summary
-                out.append({"title": title, "link": link, "dt": entry_datetime(e), "snippet": snippet[:snippet_chars]})
-            return out
-        except Exception as exc:  # noqa: BLE001 - one bad feed must not kill the run
-            if attempt == retries:
-                log(f"WARN: feed failed ({type(exc).__name__}: {str(exc)[:120]}) {url[:100]}")
-            else:
-                time.sleep(2 * (attempt + 1))
-    return None
-
-
-def make_item(raw: dict[str, Any], origin: str, **extra: Any) -> dict[str, Any]:
-    item = {
-        "title": raw["title"],
-        "link": raw["link"],
-        "dt": raw["dt"],
-        "snippet": raw["snippet"],
-        "origin": origin,
-        "is_update": False,
-        "source": "Google News",
+def save_state(seen: list[str]) -> None:
+    """Persist deduplicated seen list capped at MAX_SEEN."""
+    deduped: list[str] = []
+    seen_set: set[str] = set()
+    for item in seen:
+        if item not in seen_set:
+            seen_set.add(item)
+            deduped.append(item)
+    trimmed = deduped[-MAX_SEEN:]
+    payload = {
+        "updated_at": datetime.now(TZ).isoformat(),
+        "count": len(trimmed),
+        "seen": trimmed,
     }
-    item.update(extra)
-    return item
+    STATE_FILE.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
 
 
-# --------------------------------------------------------------------------- #
-# Collection
-# --------------------------------------------------------------------------- #
-def fetch_direct(feed: tuple[str, str, bool]) -> tuple[str, list[dict[str, Any]]]:
-    name, url, filtered = feed
-    host = (urllib.parse.urlparse(url).hostname or "").removeprefix("www.")
-    entries = fetch_feed(url, snippet_chars=DIRECT_SNIPPET_CHARS, timeout=40)
-    source = name
-    if entries is None and host not in NO_SITE_FALLBACK_HOSTS:
-        # Blocked or down: recover the same site through Google News instead
-        entries = fetch_feed(GN_BASE + urllib.parse.quote(f"site:{host} when:1d"))
-        source = f"{name} (via Google News)"
-        filtered = False
-        if entries:
-            log(f"Recovered {name} through Google News ({len(entries)} entries)")
-    entries = entries or []
-    if filtered:
-        entries = [e for e in entries if KEYWORDS.search(f"{e['title']} {e['snippet']}")]
-    return source, entries
+def clean_text(raw: str, max_chars: int) -> str:
+    """Strip HTML tags, unescape entities, collapse whitespace, and truncate cleanly."""
+    if not raw:
+        return ""
+    text = html.unescape(raw)
+    text = re.sub(r"<[^>]+>", " ", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    if len(text) <= max_chars:
+        return text
+    cut = text[:max_chars].rsplit(" ", 1)[0]
+    return (cut or text[:max_chars]).rstrip(".,;:") + "..."
 
 
-def collect_arxiv() -> list[dict[str, Any]]:
+def canonical_url(url: str) -> str:
+    """Normalize URL for deduplication (strip tracking params & fragments)."""
+    if not url:
+        return ""
+    try:
+        parsed = urllib.parse.urlsplit(url.strip())
+        query_pairs = [
+            (k, v)
+            for k, v in urllib.parse.parse_qsl(parsed.query, keep_blank_values=False)
+            if not k.lower().startswith(("utm_", "fbclid", "gclid", "mc_", "ref", "oc"))
+        ]
+        cleaned = urllib.parse.urlunsplit(
+            (
+                parsed.scheme.lower(),
+                parsed.netloc.lower(),
+                parsed.path.rstrip("/"),
+                urllib.parse.urlencode(query_pairs),
+                "",
+            )
+        )
+        return cleaned or url.strip()
+    except Exception:
+        return url.strip()
+
+
+def title_fingerprint(title: str) -> str:
+    """Create normalized title hash to suppress cross-syndicated duplicates."""
+    norm = re.sub(r"\s+-\s+[^-]+$", "", title.strip())  # strip trailing " - Publisher"
+    norm = re.sub(r"[^a-z0-9]+", " ", norm.lower()).strip()
+    return hashlib.sha1(norm.encode("utf-8")).hexdigest()[:16]
+
+
+def parse_entry_dt(entry: Any) -> datetime | None:
+    """Extract timezone-aware UTC datetime from a feedparser entry."""
+    for attr in ("published_parsed", "updated_parsed"):
+        st = getattr(entry, attr, None)
+        if st:
+            try:
+                ts = calendar.timegm(st)
+                return datetime.fromtimestamp(ts, tz=timezone.utc)
+            except Exception:
+                pass
+    for attr in ("published", "updated"):
+        val = getattr(entry, attr, None)
+        if val:
+            try:
+                dt = dateparser.parse(val)
+                if dt:
+                    if dt.tzinfo is None:
+                        dt = dt.replace(tzinfo=timezone.utc)
+                    return dt.astimezone(timezone.utc)
+            except Exception:
+                pass
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Feed Fetching & Recovery
+# ---------------------------------------------------------------------------
+
+
+def parse_feed_entries(
+    feed_bytes: bytes,
+    source_name: str,
+    origin_kind: str,
+    window_hours: int,
+    snippet_chars: int,
+    needs_kw_filter: bool = False,
+    kw_regex: re.Pattern[str] = KEYWORDS,
+) -> list[dict[str, Any]]:
+    parsed = feedparser.parse(feed_bytes)
+    cutoff = datetime.now(timezone.utc) - timedelta(hours=window_hours)
+    results: list[dict[str, Any]] = []
+
+    for entry in getattr(parsed, "entries", []):
+        title = clean_text(getattr(entry, "title", ""), 260)
+        link = (getattr(entry, "link", "") or "").strip()
+        if not title or not link:
+            continue
+
+        dt = parse_entry_dt(entry)
+        if dt is not None and dt < cutoff:
+            continue
+
+        raw_summary = ""
+        if getattr(entry, "summary", None):
+            raw_summary = entry.summary
+        elif getattr(entry, "content", None):
+            raw_summary = entry.content[0].get("value", "")
+
+        summary = clean_text(raw_summary, snippet_chars)
+        # Drop Google News snippets that merely repeat the title verbatim
+        if origin_kind == "gn" and summary.lower().startswith(title.lower()[:50]):
+            summary = ""
+
+        haystack = f"{title} {summary}"
+        if needs_kw_filter and not kw_regex.search(haystack):
+            continue
+
+        actual_source = source_name
+        src_obj = getattr(entry, "source", None)
+        if origin_kind == "gn" and isinstance(src_obj, dict) and src_obj.get("title"):
+            actual_source = clean_text(src_obj["title"], 60)
+
+        results.append(
+            {
+                "title": title,
+                "url": link,
+                "source": actual_source,
+                "summary": summary,
+                "published": dt.isoformat() if dt else "",
+                "kind": origin_kind,
+                "watchlist_hit": bool(WATCHLIST.search(haystack)),
+            }
+        )
+    return results
+
+
+def fetch_direct_feed(
+    name: str, url: str, needs_kw: bool
+) -> tuple[list[dict[str, Any]], tuple[str, str] | None]:
+    """Fetch one direct RSS/Atom feed; return (items, blocked_host_info_for_gn_recovery)."""
+    host = urllib.parse.urlsplit(url).netloc.lower()
+    bare_host = host[4:] if host.startswith("www.") else host
+    try:
+        resp = requests.get(url, headers=BROWSER_HEADERS, timeout=18)
+        if resp.status_code in (401, 403, 406, 429) or resp.status_code >= 500:
+            print(f"[feed-blocked] {name} ({host}) -> HTTP {resp.status_code}", file=sys.stderr)
+            if bare_host not in NO_SITE_FALLBACK_HOSTS:
+                return [], (name, bare_host)
+            return [], None
+        resp.raise_for_status()
+        items = parse_feed_entries(
+            resp.content,
+            source_name=name,
+            origin_kind="direct",
+            window_hours=NEWS_WINDOW_H,
+            snippet_chars=DIRECT_SNIPPET_CHARS,
+            needs_kw_filter=needs_kw,
+        )
+        return items, None
+    except Exception as exc:
+        print(f"[feed-err] {name} ({host}) -> {type(exc).__name__}: {exc}", file=sys.stderr)
+        if bare_host not in NO_SITE_FALLBACK_HOSTS:
+            return [], (name, bare_host)
+        return [], None
+
+
+def fetch_gn_query(query: str, label: str = "Google News") -> list[dict[str, Any]]:
+    url = GN_BASE + urllib.parse.quote(query)
+    try:
+        resp = requests.get(url, headers=BROWSER_HEADERS, timeout=18)
+        resp.raise_for_status()
+        return parse_feed_entries(
+            resp.content,
+            source_name=label,
+            origin_kind="gn",
+            window_hours=NEWS_WINDOW_H,
+            snippet_chars=GN_SNIPPET_CHARS,
+            needs_kw_filter=False,
+        )
+    except Exception as exc:
+        print(f"[gn-err] {query[:60]} -> {type(exc).__name__}: {exc}", file=sys.stderr)
+        return []
+
+
+def fetch_arxiv() -> list[dict[str, Any]]:
+    """Query arXiv API across 6 domain queries, falling back to category Atom RSS if blocked."""
     items: list[dict[str, Any]] = []
-    api_ok = True
+    api_ok = False
+
     for q in ARXIV_QUERIES:
-        entries = fetch_feed(ARXIV_BASE + urllib.parse.quote(q), retries=1,
-                             snippet_chars=DIRECT_SNIPPET_CHARS, headers=ARXIV_HEADERS)
-        if entries is None:
-            api_ok = False
-            break  # API is blocking us; skip the remaining queries and use the RSS fallback
-        items += [make_item(e, "landscape", source="arXiv") for e in entries]
-        time.sleep(3)  # arXiv asks for polite access
-    if not api_ok:
-        log("arXiv API unavailable, falling back to arXiv category RSS with keyword filter")
-        entries = fetch_feed(ARXIV_RSS_FALLBACK, retries=1, snippet_chars=DIRECT_SNIPPET_CHARS,
-                             headers=ARXIV_HEADERS) or []
-        items += [make_item(e, "landscape", source="arXiv RSS") for e in entries
-                  if ARXIV_KEYWORDS.search(f"{e['title']} {e['snippet']}")]
-    log(f"arXiv: {len(items)} raw entries")
+        url = ARXIV_BASE + urllib.parse.quote(q)
+        try:
+            resp = requests.get(url, headers=ARXIV_HEADERS, timeout=22)
+            if resp.status_code == 200 and b"<entry>" in resp.content:
+                api_ok = True
+                items.extend(
+                    parse_feed_entries(
+                        resp.content,
+                        source_name="arXiv",
+                        origin_kind="arxiv",
+                        window_hours=ARXIV_WINDOW_H,
+                        snippet_chars=DIRECT_SNIPPET_CHARS,
+                        needs_kw_filter=False,
+                    )
+                )
+            else:
+                print(f"[arxiv-api] status={resp.status_code} for query={q[:45]}", file=sys.stderr)
+        except Exception as exc:
+            print(f"[arxiv-err] {type(exc).__name__}: {exc}", file=sys.stderr)
+        time.sleep(0.4)  # polite pacing for arXiv API
+
+    if not api_ok or not items:
+        print("[arxiv-fallback] Switching to rss.arxiv.org category Atom feed", file=sys.stderr)
+        try:
+            resp = requests.get(ARXIV_RSS_FALLBACK, headers=BROWSER_HEADERS, timeout=25)
+            resp.raise_for_status()
+            items.extend(
+                parse_feed_entries(
+                    resp.content,
+                    source_name="arXiv",
+                    origin_kind="arxiv",
+                    window_hours=ARXIV_WINDOW_H,
+                    snippet_chars=DIRECT_SNIPPET_CHARS,
+                    needs_kw_filter=True,
+                    kw_regex=ARXIV_KEYWORDS,
+                )
+            )
+        except Exception as exc:
+            print(f"[arxiv-fallback-err] {type(exc).__name__}: {exc}", file=sys.stderr)
+
     return items
 
 
-def collect_landscape() -> list[dict[str, Any]]:
-    """Google News queries + direct/official feeds + arXiv."""
-    gn_urls = [GN_BASE + urllib.parse.quote(q) for q in GN_QUERIES]
-    items: list[dict[str, Any]] = []
-    with ThreadPoolExecutor(max_workers=10) as pool:
-        gn_results = list(pool.map(fetch_feed, gn_urls))
-        direct_results = list(pool.map(fetch_direct, DIRECT_FEEDS))
-    for entries in gn_results:
-        items += [make_item(e, "landscape", source="Google News") for e in (entries or [])]
-    for source, entries in direct_results:
-        items += [make_item(e, "landscape", source=source) for e in entries]
-    log(f"Landscape: {len(GN_QUERIES)} Google News queries + {len(DIRECT_FEEDS)} direct feeds, {len(items)} raw entries")
-    return items + collect_arxiv()
+def gather_all_items(seen_set: set[str]) -> tuple[list[dict[str, Any]], list[str]]:
+    """Collect, recover blocked feeds, deduplicate, and prioritize up to MAX_ITEMS."""
+    raw_items: list[dict[str, Any]] = []
+    blocked_hosts: dict[str, str] = {}  # bare_host -> feed_name
 
+    with ThreadPoolExecutor(max_workers=12) as pool:
+        direct_futs = [pool.submit(fetch_direct_feed, n, u, kw) for n, u, kw in DIRECT_FEEDS]
+        gn_futs = [pool.submit(fetch_gn_query, q) for q in GN_QUERIES]
+        arxiv_fut = pool.submit(fetch_arxiv)
 
-_STOP = {"the", "and", "for", "with", "of", "in", "on", "to", "a", "an"}
+        for fut in as_completed(direct_futs):
+            items, blocked = fut.result()
+            raw_items.extend(items)
+            if blocked:
+                b_name, b_host = blocked
+                blocked_hosts[b_host] = b_name
 
+        for fut in as_completed(gn_futs):
+            raw_items.extend(fut.result())
 
-def topic_relevant(topic: str, title: str) -> bool:
-    """Title must really mention the watched topic (ported from n8n)."""
-    words = [w for w in re.split(r"[^a-z0-9]+", topic.lower()) if len(w) >= 2 and w not in _STOP]
-    if not words:
-        return False
-    t = title.lower()
-    hits = sum(1 for w in words if w[:5] in t)
-    need = len(words) if len(words) <= 2 else -(-len(words) * 6 // 10)  # ceil(0.6 * n)
-    return hits >= need
+        raw_items.extend(arxiv_fut.result())
 
+    # Recover blocked direct feeds via Google News site:<host> when:1d
+    if blocked_hosts:
+        print(f"[recovery] Running GN site: recovery for {len(blocked_hosts)} blocked hosts")
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            rec_futs = [
+                pool.submit(fetch_gn_query, f"site:{host} when:1d", name)
+                for host, name in blocked_hosts.items()
+            ]
+            for fut in as_completed(rec_futs):
+                for item in fut.result():
+                    if KEYWORDS.search(f"{item['title']} {item['summary']}"):
+                        raw_items.append(item)
 
-def collect_watchlist(state: dict[str, Any]) -> list[dict[str, Any]]:
-    """Flag new URLs on tracked stories as [UPDATE] and update the watchlist rows."""
-    rows = [r for r in state["watchlist"] if r.get("topic")]
-    if not rows:
-        return []
-    urls = [GN_BASE + urllib.parse.quote(f"{r['topic']} when:1d") for r in rows]
-    with ThreadPoolExecutor(max_workers=10) as pool:
-        results = list(pool.map(fetch_feed, urls))
+    # Deduplicate against state.json and within current run
+    unique_items: list[dict[str, Any]] = []
+    newly_seen_keys: list[str] = []
+    run_seen: set[str] = set()
 
-    updates: list[dict[str, Any]] = []
-    for row, entries in zip(rows, results):
-        topic = row["topic"]
-        entries = [e for e in (entries or []) if e["dt"] and topic_relevant(topic, e["title"])]
-        if not entries:
+    for item in raw_items:
+        c_url = canonical_url(item["url"])
+        t_fp = f"title:{title_fingerprint(item['title'])}"
+        if c_url in seen_set or t_fp in seen_set or c_url in run_seen or t_fp in run_seen:
             continue
-        entries.sort(key=lambda e: e["dt"], reverse=True)
-        newest = entries[0]
-        seen = row.get("last_seen_url", "")
-        if newest["link"] == seen:
-            continue
-        for e in [x for x in entries if x["link"] != seen][:3]:
-            raw = dict(e)
-            raw["title"] = f"[UPDATE] {topic}: {e['title']}"
-            updates.append(make_item(raw, "watchlist", topic=topic, is_update=True, source="Watchlist"))
-        row["last_seen_url"] = newest["link"]
-        row["last_updated"] = now_utc().isoformat(timespec="seconds")
-    log(f"Watchlist: {len(rows)} topics checked, {len(updates)} [UPDATE] items")
-    return updates
+        run_seen.add(c_url)
+        run_seen.add(t_fp)
+        newly_seen_keys.extend([c_url, t_fp])
+        unique_items.append(item)
 
+    # Prioritize: 1) Watchlist hits, 2) Direct feeds & arXiv (fuller snippets), 3) Google News
+    def priority_key(it: dict[str, Any]) -> tuple[int, int, str]:
+        wl = 0 if it["watchlist_hit"] else 1
+        kind_rank = {"direct": 0, "arxiv": 1, "gn": 2}.get(it["kind"], 3)
+        return (wl, kind_rank, it["published"])
 
-def build_items(state: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, str]]:
-    """Collect, filter by age, dedupe, rank, cap and number the items."""
-    watch = collect_watchlist(state)
-    landscape = collect_landscape()
-    now = now_utc()
-    seen = set(state["seen_urls"])
-
-    fresh: list[dict[str, Any]] = []
-    dupes: set[str] = set()
-    # watchlist first so that [UPDATE] flags win when a URL shows up twice
-    for it in watch + landscape:
-        link, dt = it["link"], it["dt"]
-        if not dt:
-            continue
-        window = ARXIV_WINDOW_H if "arxiv.org" in link else NEWS_WINDOW_H
-        age_h = (now - dt).total_seconds() / 3600
-        if age_h > window or age_h < -2:
-            continue
-        if link in dupes or link in seen:
-            continue
-        dupes.add(link)
-        fresh.append(it)
-
-    def rank(it: dict[str, Any]) -> tuple[int, float]:
-        # updates first, then feeds with real article text, then Google News; newest first
-        tier = 0 if it["is_update"] else (2 if it["source"] == "Google News" else 1)
-        return tier, -it["dt"].timestamp()
-
-    fresh.sort(key=rank)
-    fresh = fresh[:MAX_ITEMS]
-
-    id_map: dict[str, str] = {}
-    for idx, it in enumerate(fresh, start=1):
-        it["id"] = idx
-        id_map[str(idx)] = it["link"]
-    log(f"Fresh items after age filter/dedupe/cap: {len(fresh)}")
-    return fresh, id_map
-
-
-def items_to_prompt(items: list[dict[str, Any]], today: str) -> str:
-    lines = []
-    for it in items:
-        host = (urllib.parse.urlparse(it["link"]).hostname or "").removeprefix("www.")
-        line = f"[#{it['id']}] {it['title']} | {it['dt'].isoformat(timespec='minutes')} | {host}"
-        if it["snippet"]:
-            line += f" | {it['snippet']}"
-        lines.append(line)
-    updates = sum(1 for i in items if i["is_update"])
-    return (
-        f"Today is {today} (Asia/Karachi). Below are {len(items)} fresh source items "
-        f"({updates} are [UPDATE] items on tracked watchlist stories).\n"
-        "Each line: [#id] title | published date | source domain | snippet.\n\n"
-        + "\n".join(lines)
-        + "\n\nReturn ONLY the JSON object. No markdown, no code fences, no text before or after it."
+    unique_items.sort(key=priority_key)
+    selected = unique_items[:MAX_ITEMS]
+    print(
+        f"[collect] raw={len(raw_items)} unique_new={len(unique_items)} "
+        f"selected={len(selected)} (watchlist={sum(1 for x in selected if x['watchlist_hit'])})"
     )
+    return selected, newly_seen_keys
 
 
-# --------------------------------------------------------------------------- #
-# Gemini
-# --------------------------------------------------------------------------- #
-def repair_truncated_json(text: str) -> str:
-    """Cut a truncated JSON document back to its last complete value and close open brackets."""
-    stack: list[str] = []
-    in_str = esc = False
-    last_idx, last_stack = -1, []
-    for i, ch in enumerate(text):
-        if in_str:
-            if esc:
-                esc = False
-            elif ch == "\\":
-                esc = True
-            elif ch == '"':
-                in_str = False
-            continue
-        if ch == '"':
-            in_str = True
-        elif ch in "{[":
-            stack.append(ch)
-        elif ch in "}]":
-            if stack:
-                stack.pop()
-            last_idx, last_stack = i, list(stack)
-    if last_idx < 0:
-        raise ValueError("no complete JSON value to salvage")
-    closers = "".join("}" if c == "{" else "]" for c in reversed(last_stack))
-    return text[: last_idx + 1] + closers
+# ---------------------------------------------------------------------------
+# Gemini Synthesis & Truncated JSON Repair
+# ---------------------------------------------------------------------------
 
 
-def parse_json_loose(raw: str) -> dict[str, Any]:
-    cleaned = re.sub(r"```(?:json)?", "", raw or "", flags=re.I).strip()
-    start = cleaned.find("{")
-    if start < 0:
-        raise ValueError("no JSON object in model output")
-    cleaned = cleaned[start:]
-    end = cleaned.rfind("}")
+def build_prompt(items: list[dict[str, Any]]) -> str:
+    today_str = datetime.now(TZ).strftime("%A, %B %d, %Y")
+    channel_specs: list[str] = []
+
+    for ch_key, cfg in CHANNELS.items():
+        type_list = ", ".join(f'"{k}"' for k in cfg["types"])
+        field_lines = "\n".join(
+            f'      "{fkey}": "<{fdesc}>"' for fkey, _, _, fdesc in cfg["fields"]
+        )
+        channel_specs.append(
+            f'  "{ch_key}": [\n'
+            f"    // Role: {cfg['guide']}\n"
+            f"    // Allowed type values: {type_list}\n"
+            f"    {{\n"
+            f'      "type": "<one of allowed types>",\n'
+            f'      "title": "<crisp, factual headline, max 14 words>",\n'
+            f'      "url": "<exact URL from input items>",\n'
+            f'      "source": "<source name>",\n'
+            f"{field_lines}\n"
+            f"    }}\n"
+            f"  ]"
+        )
+
+    compact_feed = [
+        {
+            "i": idx,
+            "src": it["source"],
+            "title": it["title"],
+            "url": it["url"],
+            "summary": it["summary"],
+        }
+        for idx, it in enumerate(items)
+    ]
+
+    return f"""You are a senior RegTech & Financial Crime Market Intelligence Analyst preparing the daily morning briefing for {today_str} (Asia/Karachi).
+
+Our company builds 4 B2B RegTech products:
+- **AML Watcher**: Sanctions, PEP, and adverse media screening.
+- **Transaction Watcher**: Real-time transaction monitoring and payment/APP fraud detection.
+- **The KYB**: Global business verification and UBO (Ultimate Beneficial Owner) discovery.
+- **Facia**: Biometric liveness detection and deepfake / presentation-attack prevention.
+
+TASK:
+Analyze the {len(compact_feed)} news/research items below and populate up to {MAX_PER_CHANNEL} high-signal items per Slack channel (aim for 6 to 10 items per channel when supported by the feed; do NOT pad with irrelevant consumer/unrelated news).
+
+STRICT RULES:
+1. **Zero Hallucination:** Every company name, person name, number, fine, funding amount, CVE, regulation, and URL MUST come directly from the provided input items. Never invent statistics, dates, or URLs.
+2. **Qualitative News Allowed:** Do NOT drop strong strategic, product, regulatory, or competitor stories solely because they lack dollar figures—state the concrete facts present in the source.
+3. **Zero-Click Density:** Write punchy, information-dense bullets respecting each field's max word budget. Name which of our 4 products (`AML Watcher`, `Transaction Watcher`, `The KYB`, `Facia`) applies whenever relevant.
+4. **Deduplicate Across Channels:** Avoid repeating the exact same article across more than 2 channels unless the angle is genuinely distinct (e.g., an enforcement fine in `#compliance` vs. a prospect trigger in `#sales`).
+5. **Output Format:** Return ONLY valid JSON matching the exact schema below—no markdown fences, no commentary.
+
+OUTPUT JSON SCHEMA:
+{{
+{",\n".join(channel_specs)}
+}}
+
+INPUT FEED ITEMS (JSON):
+{json.dumps(compact_feed, ensure_ascii=False)}
+"""
+
+
+def repair_truncated_json(raw: str) -> dict[str, list[dict[str, Any]]]:
+    """Parse Gemini JSON output, salvaging complete channel items if truncated mid-stream."""
+    text = raw.strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```(?:json)?\s*", "", text)
+        text = re.sub(r"\s*```$", "", text)
+
     try:
-        data = json.loads(cleaned[: end + 1])
+        parsed = json.loads(text)
+        if isinstance(parsed, dict):
+            return parsed
     except json.JSONDecodeError:
-        log("WARN: model JSON was malformed or truncated; salvaging complete items")
-        data = json.loads(repair_truncated_json(cleaned))
-    if not isinstance(data, dict):
-        raise ValueError("model output is not a JSON object")
-    return data
+        pass
+
+    # Salvage channel-by-channel using regex + balanced brace extraction
+    salvaged: dict[str, list[dict[str, Any]]] = {k: [] for k in CHANNELS}
+    for ch_key in CHANNELS:
+        m = re.search(rf'"{re.escape(ch_key)}"\s*:\s*\[', text)
+        if not m:
+            continue
+        pos = m.end()
+        depth = 0
+        obj_start: int | None = None
+        in_str = False
+        escape = False
+
+        while pos < len(text):
+            ch = text[pos]
+            if in_str:
+                if escape:
+                    escape = False
+                elif ch == "\\":
+                    escape = True
+                elif ch == '"':
+                    in_str = False
+            else:
+                if ch == '"':
+                    in_str = True
+                elif ch == "{":
+                    if depth == 0:
+                        obj_start = pos
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                    if depth == 0 and obj_start is not None:
+                        snippet = text[obj_start : pos + 1]
+                        try:
+                            obj = json.loads(snippet)
+                            if isinstance(obj, dict) and obj.get("title") and obj.get("url"):
+                                salvaged[ch_key].append(obj)
+                        except json.JSONDecodeError:
+                            pass
+                        obj_start = None
+                elif ch == "]" and depth == 0:
+                    break
+            pos += 1
+
+    total_salvaged = sum(len(v) for v in salvaged.values())
+    if total_salvaged > 0:
+        print(f"[json-repair] Salvaged {total_salvaged} complete items from truncated JSON", file=sys.stderr)
+        return salvaged
+
+    raise ValueError("Unable to parse or salvage JSON from Gemini response")
 
 
-def analyze(prompt: str) -> dict[str, Any]:
-    client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
+def call_gemini(prompt: str) -> dict[str, list[dict[str, Any]]]:
+    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if not api_key:
+        raise RuntimeError("Missing GEMINI_API_KEY environment variable")
+
+    client = genai.Client(api_key=api_key)
     config = types.GenerateContentConfig(
-        system_instruction=build_system_prompt(),
         temperature=0.2,
         max_output_tokens=GEMINI_MAX_OUTPUT,
         response_mime_type="application/json",
     )
-    # (model, seconds to wait after a failure) - give the primary model several chances before the lite fallback
-    plan = [
-        (GEMINI_MODEL, 10), (GEMINI_MODEL, 20), (GEMINI_MODEL, 40), (GEMINI_MODEL, 60),
-        (GEMINI_FALLBACK_MODEL, 10), (GEMINI_FALLBACK_MODEL, 20),
+
+    attempts: list[tuple[str, int]] = [
+        (GEMINI_MODEL, 10),
+        (GEMINI_MODEL, 20),
+        (GEMINI_MODEL, 40),
+        (GEMINI_MODEL, 60),
+        (GEMINI_FALLBACK_MODEL, 10),
+        (GEMINI_FALLBACK_MODEL, 20),
     ]
+
     last_err: Exception | None = None
-    for attempt, (model, wait) in enumerate(plan, start=1):
+    for idx, (model_name, backoff_s) in enumerate(attempts, start=1):
         try:
-            log(f"Gemini call {attempt}/{len(plan)} with {model}")
-            resp = client.models.generate_content(model=model, contents=prompt, config=config)
-            data = parse_json_loose(resp.text or "")
-            log(f"Gemini OK with {model}")
+            print(f"[gemini] Attempt {idx}/{len(attempts)} using {model_name}...")
+            resp = client.models.generate_content(
+                model=model_name,
+                contents=prompt,
+                config=config,
+            )
+            raw_text = resp.text or ""
+            if not raw_text.strip():
+                raise RuntimeError("Empty response text from Gemini")
+            data = repair_truncated_json(raw_text)
+            counts = {k: len(data.get(k, [])) for k in CHANNELS}
+            print(f"[gemini] Success ({model_name}) -> counts: {counts}")
             return data
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             last_err = exc
-            log(f"WARN: Gemini attempt {attempt} failed: {type(exc).__name__}: {str(exc)[:200]}")
-            if attempt < len(plan):
-                time.sleep(wait)
-    raise RuntimeError(f"Gemini failed after {len(plan)} attempts: {last_err}")
+            print(
+                f"[gemini-warn] Attempt {idx} ({model_name}) failed: {type(exc).__name__}: {exc}",
+                file=sys.stderr,
+            )
+            if idx < len(attempts):
+                print(f"[gemini-warn] Sleeping {backoff_s}s before next attempt...", file=sys.stderr)
+                time.sleep(backoff_s)
+
+    raise RuntimeError(f"All Gemini attempts exhausted. Last error: {last_err}")
 
 
-# --------------------------------------------------------------------------- #
-# Slack Block Kit
-# --------------------------------------------------------------------------- #
-PRIO = {"high": "🔴", "medium": "🟡"}
-PRODUCT_EMOJI = {
-    "AML Watcher": "🛡️",
-    "Transaction Watcher": "💸",
-    "The KYB": "🏢",
-    "Facia": "🧬",
-    "All": "🌐",
-}
+# ---------------------------------------------------------------------------
+# Slack Delivery (Block Kit)
+# ---------------------------------------------------------------------------
 
 
-def esc(text: Any) -> str:
-    return str(text if text is not None else "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-
-
-def clip(text: Any, limit: int) -> str:
-    text = str(text if text is not None else "")
-    return text if len(text) <= limit else text[: limit - 1] + "…"
-
-
-def link_for(item_id: Any, id_map: dict[str, str]) -> str:
-    url = id_map.get(str(item_id))
-    if not url:
-        return ""
-    safe = url.replace("|", "%7C").replace("<", "%3C").replace(">", "%3E")
-    return f"<{safe}|Source →>"
-
-
-def section(text: str) -> dict[str, Any]:
-    return {"type": "section", "text": {"type": "mrkdwn", "text": clip(text, MAX_SECTION_CHARS)}}
-
-
-def context(text: str) -> dict[str, Any]:
-    return {"type": "context", "elements": [{"type": "mrkdwn", "text": clip(text, MAX_SECTION_CHARS)}]}
-
-
-def header(text: str) -> dict[str, Any]:
-    return {"type": "header", "text": {"type": "plain_text", "text": clip(text, 149), "emoji": True}}
-
-
-def prod_label(product: Any) -> str:
-    product = product if product in PRODUCT_EMOJI else "All"
-    return f"{PRODUCT_EMOJI[product]} {product}"
-
-
-def item_blocks(channel: str, it: dict[str, Any], id_map: dict[str, str]) -> list[dict[str, Any]]:
-    """Two blocks per item: a self-contained section + a context line."""
-    cfg = CHANNELS[channel]
-    lines = [
-        f"{PRIO.get(it.get('priority'), '🟡')} *{esc(it.get('entity'))}*  —  *{esc(it.get('headline'))}*"
-        + ("  `UPDATE`" if it.get("is_update") else "")
-    ]
-    fields = cfg["fields"]
-    for idx, (fkey, emoji, label, _desc) in enumerate(fields):
-        val = it.get(fkey)
-        if not val:
-            continue
-        prefix = ">" if idx == len(fields) - 1 else ""
-        lines.append(f"{prefix}{emoji} *{label}:* {esc(val)}")
-
-    meta = [cfg["types"].get(it.get("type"), "📌 Intel"), prod_label(it.get("product")),
-            f"🌍 {esc(it.get('region') or 'Global')}"]
-    link = link_for(it.get("id"), id_map)
-    if link:
-        meta.append(link)
-    return [section("\n".join(lines)), context("  ·  ".join(meta))]
-
-
-def build_messages(
-    channel: str, items: list[dict[str, Any]], pulse: str, today: str, scanned: int, id_map: dict[str, str]
-) -> list[dict[str, Any]]:
-    """Return one or more Slack payloads (blocks + fallback text) for a channel."""
-    title = CHANNELS[channel]["title"]
-    footer = context(
-        f"🤖 RegTech Intel · {scanned} stories scanned · 🔴 high 🟡 medium · AI-generated, verify before acting"
-    )
-    opening = [header(f"{title} · {today}")]
-    if pulse:
-        opening.append(section(f">🌡️ *Market pulse:* {esc(pulse)}"))
-
-    # pack whole items (never split inside an item); reserve room for part marker + footer
-    budget = MAX_BLOCKS - 2
-    packs: list[list[dict[str, Any]]] = []
-    cur: list[dict[str, Any]] = list(opening)
-    for it in items:
-        blocks = item_blocks(channel, it, id_map)
-        if cur and len(cur) + len(blocks) > budget:
-            packs.append(cur)
-            cur = [header(f"{title} · {today} · contd.")]
-        cur += blocks
-    packs.append(cur)
-
-    n = len(packs)
-    messages = []
-    for i, blocks in enumerate(packs, start=1):
-        blocks = list(blocks)
-        if n > 1:
-            blocks.insert(0, context(f"(part {i}/{n})"))
-        if i == n:
-            blocks.append(footer)
-        suffix = f" (part {i}/{n})" if n > 1 else ""
-        messages.append({"text": f"{title} · {today}{suffix}", "blocks": blocks})
-    return messages
-
-
-def clean_items(raw: Any, channel: str) -> list[dict[str, Any]]:
-    first_field = CHANNELS[channel]["fields"][0][0]
-    items = [
-        x for x in (raw if isinstance(raw, list) else [])
-        if isinstance(x, dict) and x.get("headline") and x.get(first_field)
-    ]
-    items.sort(key=lambda x: x.get("priority") != "high")  # stable: high first
-    return items[:MAX_PER_CHANNEL]
-
-
-# --------------------------------------------------------------------------- #
-# Slack delivery
-# --------------------------------------------------------------------------- #
-def slack_call(method: str, token: str, *, payload: dict[str, Any] | None = None,
-               params: dict[str, Any] | None = None) -> dict[str, Any]:
-    url = f"https://slack.com/api/{method}"
+def slack_api(token: str, method: str, payload: dict[str, Any] | None = None, params: dict[str, Any] | None = None) -> dict[str, Any]:
+    url = f"[https://slack.com/api/](https://slack.com/api/){method}"
     headers = {"Authorization": f"Bearer {token}"}
-    for _ in range(4):
-        if payload is not None:
-            resp = requests.post(url, headers={**headers, "Content-Type": "application/json; charset=utf-8"},
-                                 json=payload, timeout=30)
-        else:
-            resp = requests.get(url, headers=headers, params=params, timeout=30)
-        if resp.status_code == 429:
-            wait = int(resp.headers.get("Retry-After", "5"))
-            log(f"Slack rate limited, sleeping {wait}s")
-            time.sleep(wait + 1)
-            continue
-        resp.raise_for_status()
-        return resp.json()
-    return {"ok": False, "error": "rate_limited"}
+    if payload is not None:
+        headers["Content-Type"] = "application/json; charset=utf-8"
+        resp = requests.post(url, headers=headers, json=payload, timeout=20)
+    else:
+        resp = requests.get(url, headers=headers, params=params or {}, timeout=20)
+    resp.raise_for_status()
+    data = resp.json()
+    if not data.get("ok"):
+        raise RuntimeError(f"Slack API {method} failed: {data.get('error', data)}")
+    return data
 
 
-def resolve_channels(token: str) -> dict[str, str]:
-    """Map channel names (or env overrides) to IDs. Channels that cannot be found are skipped with a warning."""
-    wanted = {key: os.environ.get(cfg["env"], cfg["default"]).lstrip("#") for key, cfg in CHANNELS.items()}
-    resolved: dict[str, str] = {}
-    for key, val in wanted.items():  # anything that already looks like an ID is used as-is
-        if re.fullmatch(r"[CG][A-Z0-9]{8,}", val):
-            resolved[key] = val
-    if len(resolved) == len(wanted):
-        return resolved
-
-    by_name: dict[str, str] = {}
-    cursor = ""
+def resolve_channel_map(token: str) -> dict[str, str]:
+    """Map channel names (without #) -> channel IDs across public and private channels."""
+    mapping: dict[str, str] = {}
+    cursor: str | None = None
     while True:
-        params = {"types": "public_channel,private_channel", "exclude_archived": "true", "limit": 1000}
+        params: dict[str, Any] = {
+            "types": "public_channel,private_channel",
+            "exclude_archived": "true",
+            "limit": 200,
+        }
         if cursor:
             params["cursor"] = cursor
-        data = slack_call("conversations.list", token, params=params)
-        if not data.get("ok"):
-            raise RuntimeError(f"Slack conversations.list failed: {data.get('error')}")
+        data = slack_api(token, "conversations.list", params=params)
         for ch in data.get("channels", []):
-            by_name[ch["name"]] = ch["id"]
-        cursor = (data.get("response_metadata") or {}).get("next_cursor", "")
+            name = (ch.get("name") or "").lower()
+            cid = ch.get("id")
+            if name and cid:
+                mapping[name] = cid
+        cursor = (data.get("response_metadata") or {}).get("next_cursor")
         if not cursor:
             break
-    for key, val in wanted.items():
-        if key in resolved:
-            continue
-        if val in by_name:
-            resolved[key] = by_name[val]
-        else:
-            log(f"ERROR: Slack channel '#{val}' not found. Create it and run /invite @YourBotName there.")
-    return resolved
+    return mapping
 
 
-def post_message(token: str, channel_id: str, message: dict[str, Any]) -> bool:
-    payload = {
-        "channel": channel_id,
-        "text": message["text"],
-        "blocks": message["blocks"],
-        "unfurl_links": False,
-        "unfurl_media": False,
-    }  # no thread_ts: every message is a top-level post
-    data = slack_call("chat.postMessage", token, payload=payload)
-    if not data.get("ok"):
-        err = data.get("error")
-        hint = " (run /invite @YourBotName in that channel)" if err in {"not_in_channel", "channel_not_found"} else ""
-        log(f"ERROR: chat.postMessage failed for {channel_id}: {err}{hint} {data.get('response_metadata', '')}")
-        return False
-    return True
+def sanitize_slack_text(text: str) -> str:
+    """Escape &, <, > for Slack mrkdwn safety."""
+    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").strip()
 
 
-# --------------------------------------------------------------------------- #
-# Main
-# --------------------------------------------------------------------------- #
-def main() -> int:
-    for var in ("GEMINI_API_KEY", "SLACK_BOT_TOKEN"):
-        if not os.environ.get(var):
-            log(f"ERROR: missing environment variable {var}")
-            return 1
-    token = os.environ["SLACK_BOT_TOKEN"]
+def format_item_block(ch_key: str, idx: int, item: dict[str, Any]) -> dict[str, Any]:
+    cfg = CHANNELS[ch_key]
+    raw_type = str(item.get("type", "")).strip()
+    type_badge = cfg["types"].get(raw_type) or next(iter(cfg["types"].values()))
 
-    state = load_state()
-    items, id_map = build_items(state)
+    title = sanitize_slack_text(str(item.get("title", "Untitled")))
+    url = str(item.get("url", "")).strip()
+    source = sanitize_slack_text(str(item.get("source", "News")))
+
+    header_line = f"*{idx}. {type_badge}*  |  <{url}|{title}>  _({source})_"
+    field_lines: list[str] = [header_line]
+
+    for fkey, emoji, label, _ in cfg["fields"]:
+        val = sanitize_slack_text(str(item.get(fkey, "")))
+        if val:
+            field_lines.append(f"{emoji} *{label}:* {val}")
+
+    body = "\n".join(field_lines)
+    if len(body) > MAX_SECTION_CHARS:
+        body = body[: MAX_SECTION_CHARS - 3].rstrip() + "..."
+
+    return {
+        "type": "section",
+        "text": {"type": "mrkdwn", "text": body},
+    }
+
+
+def post_channel_digest(
+    token: str,
+    channel_id: str,
+    ch_key: str,
+    items: list[dict[str, Any]],
+    date_label: str,
+) -> None:
+    cfg = CHANNELS[ch_key]
+    clean_items = [it for it in items if isinstance(it, dict) and it.get("title") and it.get("url")][:MAX_PER_CHANNEL]
+
+    if not clean_items:
+        print(f"[slack] Skipping #{ch_key}: 0 items today.")
+        return
+
+    blocks: list[dict[str, Any]] = [
+        {
+            "type": "header",
+            "text": {
+                "type": "plain_text",
+                "text": f"{cfg['title']} — {date_label}",
+                "emoji": True,
+            },
+        },
+        {
+            "type": "context",
+            "elements": [
+                {
+                    "type": "mrkdwn",
+                    "text": f"*{len(clean_items)} curated signals* across AML Watcher • Transaction Watcher • The KYB • Facia",
+                }
+            ],
+        },
+        {"type": "divider"},
+    ]
+
+    for idx, item in enumerate(clean_items, start=1):
+        blocks.append(format_item_block(ch_key, idx, item))
+        if idx < len(clean_items):
+            blocks.append({"type": "divider"})
+
+    # Chunk safely under Slack's 50-block hard cap (MAX_BLOCKS = 45)
+    for start in range(0, len(blocks), MAX_BLOCKS):
+        chunk = blocks[start : start + MAX_BLOCKS]
+        fallback_text = f"{cfg['title']} ({date_label}) — {len(clean_items)} items"
+        slack_api(
+            token,
+            "chat.postMessage",
+            payload={
+                "channel": channel_id,
+                "text": fallback_text,
+                "blocks": chunk,
+                "unfurl_links": False,
+                "unfurl_media": False,
+            },
+        )
+        time.sleep(0.5)
+
+    print(f"[slack] Posted {len(clean_items)} items to #{ch_key} ({channel_id})")
+
+
+# ---------------------------------------------------------------------------
+# Entrypoint
+# ---------------------------------------------------------------------------
+
+
+def main() -> None:
+    slack_token = os.environ.get("SLACK_BOT_TOKEN", "").strip()
+    if not slack_token:
+        raise RuntimeError("Missing SLACK_BOT_TOKEN environment variable")
+
+    seen_list = load_state()
+    seen_set = set(seen_list)
+    print(f"[init] Loaded {len(seen_set)} seen keys from {STATE_FILE.name}")
+
+    items, newly_seen = gather_all_items(seen_set)
     if not items:
-        log("No fresh items today. Nothing to analyze or post. Exiting cleanly.")
-        return 0
+        print("[done] No new items found in window; exiting cleanly.")
+        return
 
-    today = datetime.now(TZ).strftime("%d %b %Y").lstrip("0")
-    data = analyze(items_to_prompt(items, today))
+    prompt = build_prompt(items)
+    digest_by_channel = call_gemini(prompt)
 
-    pulse = str(data.get("market_pulse") or "").strip()
-    per_channel = {key: clean_items(data.get(key), key) for key in CHANNELS}
-    log("Gemini items: " + ", ".join(f"{k}={len(v)}" for k, v in per_channel.items()))
+    channel_map = resolve_channel_map(slack_token)
+    date_label = datetime.now(TZ).strftime("%b %d, %Y")
 
-    new_urls = [it["link"] for it in items]
+    posted_any = False
+    for ch_key, cfg in CHANNELS.items():
+        override = os.environ.get(cfg["env"], "").strip()
+        target = override or cfg["default"]
+        target_clean = target.lstrip("#").lower()
 
-    if not any(per_channel.values()):
-        log("Gemini found nothing relevant for any channel. Marking items as seen and exiting.")
-        state["seen_urls"] += new_urls
-        save_state(state)
-        return 0
+        if target.startswith(("C", "G")) and target.isupper():
+            channel_id = target
+        else:
+            channel_id = channel_map.get(target_clean, "")
 
-    channel_ids = resolve_channels(token)
-
-    sent, failed = 0, 0
-    for key, chan_items in per_channel.items():
-        if not chan_items:
-            log(f"#{key}: nothing to post, skipping")
+        if not channel_id:
+            print(
+                f"[slack-warn] Channel '{target}' not found or bot not invited; skipping #{ch_key}.",
+                file=sys.stderr,
+            )
             continue
-        if key not in channel_ids:
-            log(f"#{key}: channel not found, skipping {len(chan_items)} items")
-            failed += 1
-            continue
-        for message in build_messages(key, chan_items, pulse, today, len(items), id_map):
-            if post_message(token, channel_ids[key], message):
-                sent += 1
-                log(f"Posted to #{key} ({len(message['blocks'])} blocks)")
-            else:
-                failed += 1
-            time.sleep(1)
 
-    if sent:
-        state["seen_urls"] += new_urls
-        save_state(state)
-        log(f"State saved ({len(state['seen_urls'])} seen URLs).")
+        try:
+            post_channel_digest(
+                slack_token,
+                channel_id,
+                ch_key,
+                digest_by_channel.get(ch_key, []),
+                date_label,
+            )
+            posted_any = True
+        except Exception as exc:
+            print(f"[slack-err] Failed posting to #{ch_key}: {exc}", file=sys.stderr)
+
+    if posted_any:
+        save_state(seen_list + newly_seen)
+        print(f"[state] Saved updated {STATE_FILE.name}")
     else:
-        log("No Slack message was delivered; state.json left unchanged so tomorrow can retry.")
-
-    return 1 if failed else 0
+        print("[state] No channels posted; leaving state.json unchanged so items retry next run.", file=sys.stderr)
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    main()
