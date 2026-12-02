@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""Daily RegTech competitor intel -> 3 Slack channels (#sales, #product, #marketing).
+"""Daily RegTech competitor intel -> 7 Slack channels
+(#sales, #product, #marketing, #hr, #dev, #compliance, #finance).
 
-Ported from the n8n workflow "Daily RegTech Competitor Intel to Slack".
 Runs on GitHub Actions (Python 3.13). Required env vars:
     GEMINI_API_KEY, SLACK_BOT_TOKEN
 Optional env vars:
     GEMINI_MODEL           primary model   (default: gemini-3.8-flash)
     GEMINI_FALLBACK_MODEL  fallback model  (default: gemini-3.5-flash-lite)
-    SLACK_CHANNEL_SALES / SLACK_CHANNEL_PRODUCT / SLACK_CHANNEL_MARKETING
-                           channel names or IDs (defaults: sales, product, marketing)
+    SLACK_CHANNEL_<NAME>   channel name or ID override, e.g. SLACK_CHANNEL_SALES
+    ARXIV_CONTACT          e-mail added to the arXiv User-Agent (recommended)
 """
 
 from __future__ import annotations
@@ -41,20 +41,36 @@ TZ = ZoneInfo("Asia/Karachi")
 
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.8-flash")
 GEMINI_FALLBACK_MODEL = os.environ.get("GEMINI_FALLBACK_MODEL", "gemini-3.5-flash-lite")
+GEMINI_MAX_OUTPUT = 32768
 
-MAX_ITEMS = 400
-MAX_SEEN = 1000
+MAX_ITEMS = 600
+MAX_SEEN = 2000
 NEWS_WINDOW_H = 24
 ARXIV_WINDOW_H = 72
-MAX_PER_CHANNEL = 8
+MAX_PER_CHANNEL = 10
 MAX_BLOCKS = 45
 MAX_SECTION_CHARS = 2900
-SNIPPET_CHARS = 300
+GN_SNIPPET_CHARS = 300
+DIRECT_SNIPPET_CHARS = 700
 
-UA = "Mozilla/5.0 (compatible; RegTechIntelBot/1.0; +https://github.com)"
+BROWSER_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/124.0 Safari/537.36"
+)
+BROWSER_HEADERS = {
+    "User-Agent": BROWSER_UA,
+    "Accept": "application/rss+xml, application/atom+xml, application/xml;q=0.9, text/xml;q=0.8, */*;q=0.5",
+    "Accept-Language": "en-US,en;q=0.9",
+}
+ARXIV_HEADERS = {
+    "User-Agent": "regtech-intel-digest/1.0 (GitHub Actions; mailto:"
+    + os.environ.get("ARXIV_CONTACT", "noreply@example.com")
+    + ")"
+}
 
 GN_BASE = "https://news.google.com/rss/search?hl=en-US&gl=US&ceid=US:en&q="
 
+# The 18 original queries + 15 new ones aimed at hr / dev / compliance / finance / marketing
 GN_QUERIES = [
     '("anti-money laundering" OR AML OR "sanctions screening" OR "adverse media" OR PEP screening) when:1d',
     '("transaction monitoring" OR "payment fraud" OR "APP fraud" OR "money mule" OR "fraud detection") when:1d',
@@ -74,19 +90,68 @@ GN_QUERIES = [
     '(patent OR "patent granted" OR "new technique") (fraud OR AML OR biometric OR liveness OR KYC OR "identity verification") when:1d',
     '(partners OR partnership OR integrates OR integration OR marketplace) (KYC OR AML OR KYB OR "fraud prevention" OR "identity verification") when:1d',
     '(startup OR stealth OR accelerator OR "Y Combinator" OR "demo day") (RegTech OR "financial crime" OR KYC OR fraud OR identity) when:1d',
+    # ---- new: hr ----
+    '(hires OR appoints OR appointed OR "joins as" OR "names new" OR "chief") (RegTech OR "financial crime" OR "identity verification" OR "fraud prevention" OR AML OR KYC) when:1d',
+    '(layoffs OR "job cuts" OR hiring OR "talent war" OR "skills shortage" OR salaries) (compliance OR RegTech OR fintech OR "financial crime" OR "fraud analyst") when:1d',
+    # ---- new: dev ----
+    '("open source" OR open-source OR SDK OR API OR GitHub) (KYC OR AML OR "fraud detection" OR liveness OR deepfake OR "identity verification") when:1d',
+    '(vulnerability OR CVE OR breach OR "data breach" OR exploit) (KYC OR "identity verification" OR biometrics OR payments OR fintech) when:1d',
+    '("ISO 30107" OR FIDO OR NIST OR C2PA OR "verifiable credentials" OR "digital identity" OR "mobile driving licence") (standard OR guidance OR update OR certification) when:1d',
+    # ---- new: compliance ----
+    '(OFAC OR "sanctions designations" OR "sanctions package" OR "export controls" OR "SDN list") (new OR adds OR announces OR imposes) when:1d',
+    '(GDPR OR "data protection" OR "SOC 2" OR "ISO 27001" OR "data residency" OR "biometric data" OR BIPA) (fine OR ruling OR guidance OR enforcement OR law) when:1d',
+    '("enforcement action" OR "consent order" OR "civil penalty" OR fined OR settlement) (bank OR fintech OR exchange OR "payment firm") (AML OR "money laundering" OR sanctions OR KYC) when:1d',
+    # ---- new: finance ----
+    '(raises OR raised OR "funding round" OR valuation OR unicorn) (fraud OR "identity verification" OR RegTech OR "financial crime" OR KYC OR AML) when:1d',
+    '(acquires OR acquisition OR merger OR "to acquire" OR "takes stake") ("identity verification" OR "fraud prevention" OR "compliance software" OR RegTech OR "AML software") when:1d',
+    '(earnings OR revenue OR "quarterly results" OR ARR OR IPO) (Jumio OR Onfido OR Sumsub OR Experian OR LexisNexis OR Mastercard OR Visa OR "Nice Actimize" OR Fiserv OR "Thomson Reuters" OR "Moody\'s") (fraud OR identity OR compliance OR "financial crime") when:1d',
+    '("market size" OR "market report" OR forecast OR CAGR) (RegTech OR "identity verification" OR "fraud detection" OR AML) when:1d',
+    # ---- new: regional + marketing stats ----
+    '(Pakistan OR India OR Nigeria OR Saudi OR UAE OR Singapore OR Indonesia) (fintech OR "digital bank" OR e-KYC OR "central bank") (AML OR KYC OR fraud OR regulation) when:1d',
+    '(whitepaper OR report OR survey OR "research finds") (fraud OR AML OR "identity verification" OR deepfake) (percent OR billion OR million) when:1d',
 ]
 
+# (name, url, needs_keyword_filter)
+# The first 9 are the original direct feeds; the rest are new. Broad feeds are keyword-filtered.
 DIRECT_FEEDS = [
-    ("Finextra", "https://www.finextra.com/rss/headlines.aspx"),
-    ("Biometric Update", "https://www.biometricupdate.com/feed"),
-    ("FinTech Futures", "https://www.fintechfutures.com/feed/"),
-    ("RegTech Analyst", "https://www.regtechanalyst.com/feed/"),
-    ("FinTech Global", "https://fintech.global/feed/"),
-    ("TechCrunch Fintech", "https://techcrunch.com/category/fintech/feed/"),
-    ("Hacker News", "https://hnrss.org/newest?q=KYC"),
-    ("Hacker News", "https://hnrss.org/newest?q=fraud+detection"),
-    ("Hacker News", "https://hnrss.org/newest?q=deepfake"),
+    ("Finextra", "https://www.finextra.com/rss/headlines.aspx", False),
+    ("Biometric Update", "https://www.biometricupdate.com/feed", False),
+    ("FinTech Futures", "https://www.fintechfutures.com/feed/", False),
+    ("RegTech Analyst", "https://www.regtechanalyst.com/feed/", False),
+    ("FinTech Global", "https://fintech.global/feed/", False),
+    ("TechCrunch Fintech", "https://techcrunch.com/category/fintech/feed/", False),
+    ("Hacker News", "https://hnrss.org/newest?q=KYC", False),
+    ("Hacker News", "https://hnrss.org/newest?q=fraud+detection", False),
+    ("Hacker News", "https://hnrss.org/newest?q=deepfake", False),
+    ("The Fintech Times", "https://thefintechtimes.com/feed/", True),
+    ("PYMNTS", "https://www.pymnts.com/feed/", True),
+    ("Crunchbase News", "https://news.crunchbase.com/feed/", True),
+    ("FinSMEs", "https://www.finsmes.com/feed", True),
+    ("Sifted", "https://sifted.eu/feed", True),
+    ("Banking Dive", "https://www.bankingdive.com/feeds/news/", True),
+    ("Payments Dive", "https://www.paymentsdive.com/feeds/news/", True),
+    ("HR Dive", "https://www.hrdive.com/feeds/news/", True),
+    ("SEC", "https://www.sec.gov/news/pressreleases.rss", True),
+    ("FCA", "https://www.fca.org.uk/news/rss.xml", True),
+    ("Federal Reserve", "https://www.federalreserve.gov/feeds/press_all.xml", True),
+    ("US DOJ", "https://www.justice.gov/feeds/opa/justice-news.xml", True),
+    ("CISA", "https://www.cisa.gov/news.xml", True),
+    ("The Hacker News", "https://feeds.feedburner.com/TheHackersNews", True),
+    ("Help Net Security", "https://www.helpnetsecurity.com/feed/", True),
+    ("BleepingComputer", "https://www.bleepingcomputer.com/feed/", True),
+    ("GitHub Blog", "https://github.blog/feed/", True),
+    ("Dawn Business", "https://www.dawn.com/feeds/business", True),
 ]
+NO_SITE_FALLBACK_HOSTS = {"hnrss.org", "export.arxiv.org", "rss.arxiv.org"}
+
+KEYWORDS = re.compile(
+    r"\b(aml|anti-money|money laundering|laundering|sanction\w*|kyc|kyb|know your|fraud\w*|scam\w*|"
+    r"identity|biometric\w*|deepfake\w*|liveness|compliance|regtech|financial crime|beneficial owner\w*|"
+    r"terror\w* financ\w*|ofac|fincen|fatf|bribery|corruption|breach\w*|vulnerabilit\w*|ransomware|"
+    r"phishing|authenticat\w*|fintech|crypto\w*|stablecoin\w*|hiring|layoffs?|talent|raises?|funding|"
+    r"acquir\w*|acquisition|open[- ]source|payments?|bank\w*)\b",
+    re.I,
+)
 
 ARXIV_BASE = (
     "https://export.arxiv.org/api/query?sortBy=submittedDate&sortOrder=descending"
@@ -100,99 +165,182 @@ ARXIV_QUERIES = [
     'all:"large language model" AND (all:compliance OR all:"financial crime" OR all:"anti-money laundering")',
     'all:"graph neural network" AND (all:fraud OR all:"money laundering")',
 ]
+# Fallback when the arXiv API blocks the runner: category RSS + keyword filter
+ARXIV_RSS_FALLBACK = "https://rss.arxiv.org/atom/cs.CR+cs.LG+cs.CV+cs.CL+q-fin.RM+q-fin.GN"
+ARXIV_KEYWORDS = re.compile(
+    r"\b(money laundering|aml|fraud\w*|deepfake\w*|liveness|anti-spoofing|presentation attack\w*|"
+    r"know your customer|kyc|synthetic identit\w*|transaction monitoring|financial crime|sanction\w*|"
+    r"identity verification|face forgery|biometric\w*)\b",
+    re.I,
+)
 
 PRODUCTS = ["AML Watcher", "Transaction Watcher", "The KYB", "Facia"]
 
-CHANNELS = {
+# Each channel: Slack name, title, item types, and 3 content fields (key, emoji, label, schema hint)
+CHANNELS: dict[str, dict[str, Any]] = {
     "sales": {
-        "env": "SLACK_CHANNEL_SALES",
-        "default": "sales",
         "title": "💼 Sales Intel",
+        "types": {
+            "prospect": "🎯 Prospect",
+            "battlecard": "⚔️ Battlecard",
+            "regulatory_urgency": "⏰ Regulatory urgency",
+        },
+        "guide": "prospect = a company that just raised money, expanded, was fined, breached or launched something and needs our products; battlecard = a competitor move we must counter in deals; regulatory_urgency = a rule, deadline or enforcement action that creates buying urgency.",
+        "fields": [
+            ("key_fact", "📌", "Key fact", "who did what, with exact numbers, funding/fine amounts, deadlines, jurisdictions (max 40 words)"),
+            ("why_now", "⚡", "Why now", "why this is a buying trigger and which of our products it maps to (max 25 words)"),
+            ("talk_track", "🎯", "Talk track", "exact pitch angle or battlecard counter for a sales rep (max 30 words)"),
+        ],
     },
     "product": {
-        "env": "SLACK_CHANNEL_PRODUCT",
-        "default": "product",
         "title": "🛠️ Product & Tech Intel",
+        "types": {
+            "competitor_feature": "🆚 Competitor feature",
+            "new_tech": "🧪 New tech",
+            "regulatory_spec": "⚖️ Regulatory spec",
+            "research": "🔬 Research",
+        },
+        "guide": "competitor_feature = a rival or new entrant shipped something; new_tech = new technique, model or capability; regulatory_spec = a rule that forces a product requirement; research = papers (arXiv) and technical studies.",
+        "fields": [
+            ("whats_new", "✨", "What's new", "exact capability, API, rule or paper finding, with numbers/benchmarks (max 40 words)"),
+            ("why_it_matters", "🧭", "Why it matters", "impact on our 4 products or on customers (max 25 words)"),
+            ("build_spec", "🛠️", "Build", "concrete feature, rule or integration to build, naming the product (max 30 words)"),
+        ],
     },
     "marketing": {
-        "env": "SLACK_CHANNEL_MARKETING",
-        "default": "marketing",
         "title": "📣 Marketing & Positioning Intel",
+        "types": {
+            "positioning": "🧭 Positioning",
+            "campaign_hook": "🪝 Campaign hook",
+            "trend": "📈 Trend",
+            "competitor_messaging": "🗣️ Competitor messaging",
+        },
+        "guide": "positioning = a gap or claim we can own; campaign_hook = a news event or stat to ride; trend = a rising theme buyers talk about; competitor_messaging = how a rival is pitching.",
+        "fields": [
+            ("the_angle", "📣", "Angle", "why buyers care right now, with the concrete event or stat (max 40 words)"),
+            ("proof_point", "📊", "Proof point", "a stat, date, fine or quote-able fact usable in copy (max 25 words)"),
+            ("content_idea", "✍️", "Content idea", "specific LinkedIn post, blog, comparison page or webinar hook (max 30 words)"),
+        ],
+    },
+    "hr": {
+        "title": "🧑‍💼 HR & Talent Intel",
+        "types": {
+            "talent_move": "🔀 Talent move",
+            "hiring_signal": "📈 Hiring signal",
+            "skills_trend": "🧠 Skills trend",
+            "workforce_policy": "📜 Workforce policy",
+        },
+        "guide": "talent_move = named executive/leader hires, departures, layoffs at rivals or the sector; hiring_signal = rivals or sector hiring/expanding teams or locations; skills_trend = in-demand skills, certifications, pay trends in compliance/fraud/identity; workforce_policy = labour or remote-work rules relevant to us. Name people only when the source names them.",
+        "fields": [
+            ("key_fact", "📌", "Key fact", "who, role, company, numbers (headcount, salary, location, date) (max 40 words)"),
+            ("talent_implication", "🧩", "Implication", "what it means for our hiring, retention or competition for talent (max 25 words)"),
+            ("hr_action", "✅", "HR action", "concrete recruiting, retention, upskilling or employer-brand step (max 30 words)"),
+        ],
+    },
+    "dev": {
+        "title": "💻 Dev & Engineering Intel",
+        "types": {
+            "open_source": "📦 Open source",
+            "api_sdk": "🔌 API / SDK",
+            "security_threat": "🛡️ Security threat",
+            "research_paper": "🔬 Research",
+            "standard": "📐 Standard",
+        },
+        "guide": "open_source = repos, libraries, models; api_sdk = new or changed APIs/SDKs/platform capabilities; security_threat = vulnerabilities, attack techniques (deepfake injection, bypass of liveness/KYC), breaches; research_paper = ML/engineering papers; standard = ISO/NIST/FIDO/W3C/C2PA and similar.",
+        "fields": [
+            ("whats_new", "✨", "What's new", "the technical change, with versions, benchmarks, CVE ids or numbers (max 40 words)"),
+            ("tech_detail", "⚙️", "Tech detail", "stack, algorithm, endpoint, attack vector or architecture detail (max 25 words)"),
+            ("dev_action", "🧑‍💻", "Dev action", "concrete engineering task: evaluate, patch, integrate, benchmark or prototype (max 30 words)"),
+        ],
+    },
+    "compliance": {
+        "title": "⚖️ Compliance & Regulatory Intel",
+        "types": {
+            "new_rule": "📜 New rule",
+            "enforcement": "🔨 Enforcement",
+            "deadline": "⏳ Deadline",
+            "guidance": "🧾 Guidance",
+        },
+        "guide": "new_rule = laws/regulations adopted or proposed; enforcement = fines, consent orders, sanctions designations, prosecutions; deadline = dated obligations; guidance = regulator statements, FAQs, typologies. Cover both what our customers must do and what binds us as a vendor (data protection, AI, security certifications).",
+        "fields": [
+            ("key_fact", "📌", "Key fact", "regulator, rule or fine, exact amounts, dates and jurisdiction (max 40 words)"),
+            ("who_is_affected", "🎯", "Who is affected", "which firms or sectors, and which of our products they relate to (max 25 words)"),
+            ("required_action", "✅", "Required action", "what customers or we must do, and by when (max 30 words)"),
+        ],
+    },
+    "finance": {
+        "title": "💰 Finance & Market Intel",
+        "types": {
+            "funding": "💵 Funding",
+            "m_and_a": "🤝 M&A",
+            "valuation_pricing": "🏷️ Valuation / pricing",
+            "market_size": "📊 Market size",
+            "earnings": "📈 Earnings",
+        },
+        "guide": "funding = rounds; m_and_a = acquisitions, mergers, stakes; valuation_pricing = valuations, pricing moves, contract values; market_size = market reports and forecasts; earnings = public company results and guidance.",
+        "fields": [
+            ("key_fact", "📌", "Key fact", "amount, valuation, investors, acquirer/target, revenue or growth figures, date (max 40 words)"),
+            ("why_it_matters", "🧭", "Why it matters", "competitive, pricing or market implication for us (max 25 words)"),
+            ("finance_action", "✅", "Finance action", "concrete step: pricing review, partner/target shortlist, investor intel, budget note (max 30 words)"),
+        ],
     },
 }
+for _key, _cfg in CHANNELS.items():
+    _cfg["env"] = f"SLACK_CHANNEL_{_key.upper()}"
+    _cfg["default"] = _key
+
+
+def _schema_example() -> str:
+    out: dict[str, Any] = {"market_pulse": "1 punchy sentence on today's biggest theme (max 25 words)"}
+    for key, cfg in CHANNELS.items():
+        item: dict[str, Any] = {
+            "type": "|".join(cfg["types"]),
+            "entity": "company, regulator, lab or theme",
+            "product": "AML Watcher|Transaction Watcher|The KYB|Facia|All",
+            "priority": "high|medium",
+            "is_update": False,
+            "headline": "max 12 words",
+        }
+        for fkey, _e, _l, desc in cfg["fields"]:
+            item[fkey] = desc
+        item["region"] = "Global|US|Europe|UK|GCC|Pakistan|South Asia|Asia-Pacific|Africa|LatAm"
+        item["id"] = 12
+        out[key] = [item]
+    return json.dumps(out, indent=2, ensure_ascii=False)
+
 
 # --------------------------------------------------------------------------- #
 # Gemini prompt
 # --------------------------------------------------------------------------- #
-SYSTEM_PROMPT = """You are the Chief Product & Competitive Intelligence Analyst for our 4 internal RegTech products:
+def build_system_prompt() -> str:
+    guides = "\n".join(f"- {k}: {c['guide']}" for k, c in CHANNELS.items())
+    empty = {"market_pulse": "", **{k: [] for k in CHANNELS}}
+    return f"""You are the Chief Product & Competitive Intelligence Analyst for our 4 internal RegTech products:
 - AML Watcher (sanctions, PEP, adverse media screening)
 - Transaction Watcher (real-time transaction monitoring and fraud)
 - The KYB (business verification & UBO discovery)
 - Facia (biometric liveness & deepfake detection)
 
-Mission: from the last 24 hours of source items, find competitor moves, new products and features anywhere in the AML, fraud, KYC/KYB, identity and regulatory ecosystem, funding and M&A, regulatory shifts, research, and concrete ways we can sell, build and market. Then split the intel across three internal Slack channels: sales, product, marketing.
+Mission: from the last 24 hours of source items, extract everything useful and split it across 7 internal Slack channels: {", ".join(CHANNELS)}. Each team must be able to act on the digest without opening a single link.
 
 Rules:
 - Never report news about our own 4 products.
-- Ignore SEO blogs, listicles, old news and duplicates. Include only new items. Never invent facts, numbers, people or names. Name a person only when the source item names them.
-- Surface BOTH known rivals and newly discovered or unlisted companies, startups, labs and open-source projects. arXiv papers go in the product channel as type "research".
-- When several items cover the same story, merge them into one item and use the best source id.
-- ZERO-CLICK RULE: every item must be completely self-contained. Include the exact numbers, funding or fine amounts, deadlines, jurisdictions, product names or technical mechanics from the source, so the reader never needs to open the link. If the source gives no concrete number or mechanic, skip the item.
-- Quality over quantity: at most 8 items per channel, only high-signal items, best first. Return fewer (or an empty array) when little is relevant. The same story may appear in more than one channel only if each channel gets a genuinely different angle.
+- Ignore SEO blogs, listicles, old news and duplicates. Never invent facts, numbers, people or names. Name a person only when the source item names them. Use only details that appear in the source line (title, snippet, date, domain).
+- Surface BOTH known rivals and newly discovered or unlisted companies, startups, labs and open-source projects.
+- When several items cover the same story, merge them into one item and use the best source id (prefer official, regulator and primary sources).
+- ZERO-CLICK RULE: make every item self-contained and information-rich. Pack in every concrete detail the source gives: exact numbers, funding/fine amounts, valuations, investors, deadlines, jurisdictions, names, product names, technical mechanics. Use the full word allowance of each field; do not write vague one-liners. Where the source is thin, state only what it supports and still make the action field concrete.
+- Coverage: the input has hundreds of items. Aim for 6-{MAX_PER_CHANNEL} items per channel whenever the input supports it, best first. Return fewer only when the input truly has nothing relevant for that channel.
+- The same story may appear in several channels only if each channel gets a genuinely different angle.
 - is_update is true only for a new development on a tracked or ongoing story (items marked [UPDATE]).
 - id is the number from the [#id] of the source item. Never write URLs.
-- Write everything in English only. Respect every max word/length hint in the schema.
+- Write everything in English only. Respect the max word hints.
 
 Channel guide:
-- sales: type prospect (a company that just raised money, expanded, got fined or launched something and needs our products), battlecard (a competitor move we must counter in deals), regulatory_urgency (a rule, deadline or enforcement action that creates buying urgency). talk_track is the exact pitch angle or counter, one sentence.
-- product: type competitor_feature, new_tech, regulatory_spec, research. build_spec is a concrete feature, rule or integration to build for a named product.
-- marketing: type positioning, campaign_hook, trend, competitor_messaging. content_idea is a specific LinkedIn post, blog, comparison page or webinar hook.
+{guides}
 
 Output ONLY valid JSON (no markdown fences) with exactly this schema:
-{
-  "market_pulse": "1 punchy sentence on today's biggest theme (max 25 words)",
-  "sales": [
-    {
-      "type": "prospect|battlecard|regulatory_urgency",
-      "entity": "company or regulator name",
-      "product": "AML Watcher|Transaction Watcher|The KYB|Facia|All",
-      "priority": "high|medium",
-      "is_update": false,
-      "headline": "max 10 words",
-      "key_fact": "exact numbers/funding/fine/deadline/move (max 22 words)",
-      "talk_track": "exact pitch angle or battlecard counter (max 20 words)",
-      "region": "Global|US|Europe|UK|GCC|Pakistan|South Asia|Asia-Pacific|Africa|LatAm",
-      "id": 12
-    }
-  ],
-  "product": [
-    {
-      "type": "competitor_feature|new_tech|regulatory_spec|research",
-      "entity": "company, startup, lab, or regulator name",
-      "product": "AML Watcher|Transaction Watcher|The KYB|Facia|All",
-      "priority": "high|medium",
-      "is_update": false,
-      "headline": "max 10 words",
-      "whats_new": "exact technical capability, API, rule, or paper finding (max 22 words)",
-      "build_spec": "concrete feature, rule, or integration to build (max 20 words)",
-      "id": 12
-    }
-  ],
-  "marketing": [
-    {
-      "type": "positioning|campaign_hook|trend|competitor_messaging",
-      "entity": "company, regulator, or industry theme",
-      "product": "AML Watcher|Transaction Watcher|The KYB|Facia|All",
-      "priority": "high|medium",
-      "is_update": false,
-      "headline": "max 10 words",
-      "the_angle": "why buyers care right now with concrete stat/event (max 22 words)",
-      "content_idea": "specific LinkedIn post, blog, comparison page, or webinar hook (max 20 words)",
-      "id": 12
-    }
-  ]
-}
-If nothing is relevant, return {"market_pulse":"","sales":[],"product":[],"marketing":[]}"""
+{_schema_example()}
+If nothing is relevant, return {json.dumps(empty)}"""
 
 
 # --------------------------------------------------------------------------- #
@@ -249,11 +397,26 @@ def entry_datetime(entry: Any) -> datetime | None:
     return None
 
 
-def fetch_feed(url: str, retries: int = 2) -> list[dict[str, Any]]:
-    """Download one RSS/Atom feed and return normalized entries."""
+def entry_text(entry: Any) -> str:
+    """Longest useful body text: full content:encoded if present, else summary."""
+    best = ""
+    for c in entry.get("content") or []:
+        best = max(best, c.get("value") or "", key=len)
+    best = max(best, entry.get("summary") or entry.get("description") or "", key=len)
+    return strip_html(best)
+
+
+def fetch_feed(
+    url: str,
+    retries: int = 2,
+    snippet_chars: int = GN_SNIPPET_CHARS,
+    headers: dict[str, str] | None = None,
+    timeout: int = 30,
+) -> list[dict[str, Any]] | None:
+    """Download one RSS/Atom feed. Returns entries, [] if empty, or None if the download failed."""
     for attempt in range(retries + 1):
         try:
-            resp = requests.get(url, headers={"User-Agent": UA}, timeout=30)
+            resp = requests.get(url, headers=headers or BROWSER_HEADERS, timeout=timeout)
             resp.raise_for_status()
             parsed = feedparser.parse(resp.content)
             out = []
@@ -262,22 +425,17 @@ def fetch_feed(url: str, retries: int = 2) -> list[dict[str, Any]]:
                 title = strip_html(e.get("title") or "")
                 if not link or not title:
                     continue
-                dt = entry_datetime(e)
-                out.append(
-                    {
-                        "title": title,
-                        "link": link,
-                        "dt": dt,
-                        "snippet": strip_html(e.get("summary") or e.get("description") or "")[:SNIPPET_CHARS],
-                    }
-                )
+                snippet = entry_text(e)
+                if snippet.lower().startswith(title.lower()[:30]):
+                    snippet = ""  # Google News repeats the title as its summary
+                out.append({"title": title, "link": link, "dt": entry_datetime(e), "snippet": snippet[:snippet_chars]})
             return out
         except Exception as exc:  # noqa: BLE001 - one bad feed must not kill the run
             if attempt == retries:
-                log(f"WARN: feed failed ({type(exc).__name__}: {exc}) {url[:110]}")
+                log(f"WARN: feed failed ({type(exc).__name__}: {str(exc)[:120]}) {url[:100]}")
             else:
                 time.sleep(2 * (attempt + 1))
-    return []
+    return None
 
 
 def make_item(raw: dict[str, Any], origin: str, **extra: Any) -> dict[str, Any]:
@@ -288,6 +446,7 @@ def make_item(raw: dict[str, Any], origin: str, **extra: Any) -> dict[str, Any]:
         "snippet": raw["snippet"],
         "origin": origin,
         "is_update": False,
+        "source": "Google News",
     }
     item.update(extra)
     return item
@@ -296,27 +455,58 @@ def make_item(raw: dict[str, Any], origin: str, **extra: Any) -> dict[str, Any]:
 # --------------------------------------------------------------------------- #
 # Collection
 # --------------------------------------------------------------------------- #
-def collect_landscape() -> list[dict[str, Any]]:
-    """18 Google News queries + 9 direct feeds + 6 arXiv queries."""
-    jobs = [("Google News", GN_BASE + urllib.parse.quote(q)) for q in GN_QUERIES]
-    jobs += [(name, url) for name, url in DIRECT_FEEDS]
+def fetch_direct(feed: tuple[str, str, bool]) -> tuple[str, list[dict[str, Any]]]:
+    name, url, filtered = feed
+    host = (urllib.parse.urlparse(url).hostname or "").removeprefix("www.")
+    entries = fetch_feed(url, snippet_chars=DIRECT_SNIPPET_CHARS, timeout=40)
+    source = name
+    if entries is None and host not in NO_SITE_FALLBACK_HOSTS:
+        # Blocked or down: recover the same site through Google News instead
+        entries = fetch_feed(GN_BASE + urllib.parse.quote(f"site:{host} when:1d"))
+        source = f"{name} (via Google News)"
+        filtered = False
+        if entries:
+            log(f"Recovered {name} through Google News ({len(entries)} entries)")
+    entries = entries or []
+    if filtered:
+        entries = [e for e in entries if KEYWORDS.search(f"{e['title']} {e['snippet']}")]
+    return source, entries
 
+
+def collect_arxiv() -> list[dict[str, Any]]:
     items: list[dict[str, Any]] = []
-    with ThreadPoolExecutor(max_workers=8) as pool:
-        results = list(pool.map(lambda j: fetch_feed(j[1]), jobs))
-    for (source, _), entries in zip(jobs, results):
-        items += [make_item(e, "landscape", source=source) for e in entries]
-    log(f"Landscape feeds: {len(jobs)} fetched, {len(items)} raw entries")
-
-    # arXiv asks for polite, sequential access
-    arxiv_count = 0
+    api_ok = True
     for q in ARXIV_QUERIES:
-        entries = fetch_feed(ARXIV_BASE + urllib.parse.quote(q))
+        entries = fetch_feed(ARXIV_BASE + urllib.parse.quote(q), retries=1,
+                             snippet_chars=DIRECT_SNIPPET_CHARS, headers=ARXIV_HEADERS)
+        if entries is None:
+            api_ok = False
+            break  # API is blocking us; skip the remaining queries and use the RSS fallback
         items += [make_item(e, "landscape", source="arXiv") for e in entries]
-        arxiv_count += len(entries)
-        time.sleep(3)
-    log(f"arXiv: {len(ARXIV_QUERIES)} queries, {arxiv_count} raw entries")
+        time.sleep(3)  # arXiv asks for polite access
+    if not api_ok:
+        log("arXiv API unavailable, falling back to arXiv category RSS with keyword filter")
+        entries = fetch_feed(ARXIV_RSS_FALLBACK, retries=1, snippet_chars=DIRECT_SNIPPET_CHARS,
+                             headers=ARXIV_HEADERS) or []
+        items += [make_item(e, "landscape", source="arXiv RSS") for e in entries
+                  if ARXIV_KEYWORDS.search(f"{e['title']} {e['snippet']}")]
+    log(f"arXiv: {len(items)} raw entries")
     return items
+
+
+def collect_landscape() -> list[dict[str, Any]]:
+    """Google News queries + direct/official feeds + arXiv."""
+    gn_urls = [GN_BASE + urllib.parse.quote(q) for q in GN_QUERIES]
+    items: list[dict[str, Any]] = []
+    with ThreadPoolExecutor(max_workers=10) as pool:
+        gn_results = list(pool.map(fetch_feed, gn_urls))
+        direct_results = list(pool.map(fetch_direct, DIRECT_FEEDS))
+    for entries in gn_results:
+        items += [make_item(e, "landscape", source="Google News") for e in (entries or [])]
+    for source, entries in direct_results:
+        items += [make_item(e, "landscape", source=source) for e in entries]
+    log(f"Landscape: {len(GN_QUERIES)} Google News queries + {len(DIRECT_FEEDS)} direct feeds, {len(items)} raw entries")
+    return items + collect_arxiv()
 
 
 _STOP = {"the", "and", "for", "with", "of", "in", "on", "to", "a", "an"}
@@ -339,13 +529,13 @@ def collect_watchlist(state: dict[str, Any]) -> list[dict[str, Any]]:
     if not rows:
         return []
     urls = [GN_BASE + urllib.parse.quote(f"{r['topic']} when:1d") for r in rows]
-    with ThreadPoolExecutor(max_workers=8) as pool:
+    with ThreadPoolExecutor(max_workers=10) as pool:
         results = list(pool.map(fetch_feed, urls))
 
     updates: list[dict[str, Any]] = []
     for row, entries in zip(rows, results):
         topic = row["topic"]
-        entries = [e for e in entries if e["dt"] and topic_relevant(topic, e["title"])]
+        entries = [e for e in (entries or []) if e["dt"] and topic_relevant(topic, e["title"])]
         if not entries:
             continue
         entries.sort(key=lambda e: e["dt"], reverse=True)
@@ -364,7 +554,7 @@ def collect_watchlist(state: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def build_items(state: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, str]]:
-    """Collect, filter by age, dedupe, cap and number the items."""
+    """Collect, filter by age, dedupe, rank, cap and number the items."""
     watch = collect_watchlist(state)
     landscape = collect_landscape()
     now = now_utc()
@@ -374,8 +564,7 @@ def build_items(state: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, 
     dupes: set[str] = set()
     # watchlist first so that [UPDATE] flags win when a URL shows up twice
     for it in watch + landscape:
-        link = it["link"]
-        dt = it["dt"]
+        link, dt = it["link"], it["dt"]
         if not dt:
             continue
         window = ARXIV_WINDOW_H if "arxiv.org" in link else NEWS_WINDOW_H
@@ -387,7 +576,12 @@ def build_items(state: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, 
         dupes.add(link)
         fresh.append(it)
 
-    fresh.sort(key=lambda x: not x["is_update"])  # stable: updates first
+    def rank(it: dict[str, Any]) -> tuple[int, float]:
+        # updates first, then feeds with real article text, then Google News; newest first
+        tier = 0 if it["is_update"] else (2 if it["source"] == "Google News" else 1)
+        return tier, -it["dt"].timestamp()
+
+    fresh.sort(key=rank)
     fresh = fresh[:MAX_ITEMS]
 
     id_map: dict[str, str] = {}
@@ -401,8 +595,7 @@ def build_items(state: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, 
 def items_to_prompt(items: list[dict[str, Any]], today: str) -> str:
     lines = []
     for it in items:
-        host = urllib.parse.urlparse(it["link"]).hostname or ""
-        host = host.removeprefix("www.")
+        host = (urllib.parse.urlparse(it["link"]).hostname or "").removeprefix("www.")
         line = f"[#{it['id']}] {it['title']} | {it['dt'].isoformat(timespec='minutes')} | {host}"
         if it["snippet"]:
             line += f" | {it['snippet']}"
@@ -420,12 +613,46 @@ def items_to_prompt(items: list[dict[str, Any]], today: str) -> str:
 # --------------------------------------------------------------------------- #
 # Gemini
 # --------------------------------------------------------------------------- #
+def repair_truncated_json(text: str) -> str:
+    """Cut a truncated JSON document back to its last complete value and close open brackets."""
+    stack: list[str] = []
+    in_str = esc = False
+    last_idx, last_stack = -1, []
+    for i, ch in enumerate(text):
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch in "{[":
+            stack.append(ch)
+        elif ch in "}]":
+            if stack:
+                stack.pop()
+            last_idx, last_stack = i, list(stack)
+    if last_idx < 0:
+        raise ValueError("no complete JSON value to salvage")
+    closers = "".join("}" if c == "{" else "]" for c in reversed(last_stack))
+    return text[: last_idx + 1] + closers
+
+
 def parse_json_loose(raw: str) -> dict[str, Any]:
     cleaned = re.sub(r"```(?:json)?", "", raw or "", flags=re.I).strip()
-    start, end = cleaned.find("{"), cleaned.rfind("}")
-    if start >= 0 and end > start:
-        cleaned = cleaned[start : end + 1]
-    data = json.loads(cleaned)
+    start = cleaned.find("{")
+    if start < 0:
+        raise ValueError("no JSON object in model output")
+    cleaned = cleaned[start:]
+    end = cleaned.rfind("}")
+    try:
+        data = json.loads(cleaned[: end + 1])
+    except json.JSONDecodeError:
+        log("WARN: model JSON was malformed or truncated; salvaging complete items")
+        data = json.loads(repair_truncated_json(cleaned))
     if not isinstance(data, dict):
         raise ValueError("model output is not a JSON object")
     return data
@@ -434,23 +661,30 @@ def parse_json_loose(raw: str) -> dict[str, Any]:
 def analyze(prompt: str) -> dict[str, Any]:
     client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
     config = types.GenerateContentConfig(
-        system_instruction=SYSTEM_PROMPT,
+        system_instruction=build_system_prompt(),
         temperature=0.2,
-        max_output_tokens=16384,
+        max_output_tokens=GEMINI_MAX_OUTPUT,
         response_mime_type="application/json",
     )
-    models = [GEMINI_MODEL, GEMINI_MODEL, GEMINI_FALLBACK_MODEL, GEMINI_FALLBACK_MODEL]
+    # (model, seconds to wait after a failure) - give the primary model several chances before the lite fallback
+    plan = [
+        (GEMINI_MODEL, 10), (GEMINI_MODEL, 20), (GEMINI_MODEL, 40), (GEMINI_MODEL, 60),
+        (GEMINI_FALLBACK_MODEL, 10), (GEMINI_FALLBACK_MODEL, 20),
+    ]
     last_err: Exception | None = None
-    for attempt, model in enumerate(models, start=1):
+    for attempt, (model, wait) in enumerate(plan, start=1):
         try:
-            log(f"Gemini call {attempt}/{len(models)} with {model}")
+            log(f"Gemini call {attempt}/{len(plan)} with {model}")
             resp = client.models.generate_content(model=model, contents=prompt, config=config)
-            return parse_json_loose(resp.text or "")
+            data = parse_json_loose(resp.text or "")
+            log(f"Gemini OK with {model}")
+            return data
         except Exception as exc:  # noqa: BLE001
             last_err = exc
-            log(f"WARN: Gemini attempt {attempt} failed: {type(exc).__name__}: {exc}")
-            time.sleep(5 * attempt)
-    raise RuntimeError(f"Gemini failed after {len(models)} attempts: {last_err}")
+            log(f"WARN: Gemini attempt {attempt} failed: {type(exc).__name__}: {str(exc)[:200]}")
+            if attempt < len(plan):
+                time.sleep(wait)
+    raise RuntimeError(f"Gemini failed after {len(plan)} attempts: {last_err}")
 
 
 # --------------------------------------------------------------------------- #
@@ -463,19 +697,6 @@ PRODUCT_EMOJI = {
     "The KYB": "🏢",
     "Facia": "🧬",
     "All": "🌐",
-}
-TYPE_LABEL = {
-    "prospect": "🎯 Prospect",
-    "battlecard": "⚔️ Battlecard",
-    "regulatory_urgency": "⏰ Regulatory urgency",
-    "competitor_feature": "🆚 Competitor feature",
-    "new_tech": "🧪 New tech",
-    "regulatory_spec": "⚖️ Regulatory spec",
-    "research": "🔬 Research",
-    "positioning": "🧭 Positioning",
-    "campaign_hook": "🪝 Campaign hook",
-    "trend": "📈 Trend",
-    "competitor_messaging": "🗣️ Competitor messaging",
 }
 
 
@@ -515,24 +736,25 @@ def prod_label(product: Any) -> str:
 
 def item_blocks(channel: str, it: dict[str, Any], id_map: dict[str, str]) -> list[dict[str, Any]]:
     """Two blocks per item: a self-contained section + a context line."""
-    head = (
+    cfg = CHANNELS[channel]
+    lines = [
         f"{PRIO.get(it.get('priority'), '🟡')} *{esc(it.get('entity'))}*  —  *{esc(it.get('headline'))}*"
         + ("  `UPDATE`" if it.get("is_update") else "")
-    )
-    if channel == "sales":
-        body = f"{head}\n📌 {esc(it.get('key_fact'))}\n>🎯 *Talk track:* {esc(it.get('talk_track'))}"
-    elif channel == "product":
-        body = f"{head}\n✨ *What's new:* {esc(it.get('whats_new'))}\n>🛠️ *Build:* {esc(it.get('build_spec'))}"
-    else:
-        body = f"{head}\n📣 *Angle:* {esc(it.get('the_angle'))}\n>✍️ *Content idea:* {esc(it.get('content_idea'))}"
+    ]
+    fields = cfg["fields"]
+    for idx, (fkey, emoji, label, _desc) in enumerate(fields):
+        val = it.get(fkey)
+        if not val:
+            continue
+        prefix = ">" if idx == len(fields) - 1 else ""
+        lines.append(f"{prefix}{emoji} *{label}:* {esc(val)}")
 
-    meta = [TYPE_LABEL.get(it.get("type"), "📌 Intel"), prod_label(it.get("product"))]
-    if channel == "sales":
-        meta.append(f"🌍 {esc(it.get('region') or 'Global')}")
+    meta = [cfg["types"].get(it.get("type"), "📌 Intel"), prod_label(it.get("product")),
+            f"🌍 {esc(it.get('region') or 'Global')}"]
     link = link_for(it.get("id"), id_map)
     if link:
         meta.append(link)
-    return [section(body), context("  ·  ".join(meta))]
+    return [section("\n".join(lines)), context("  ·  ".join(meta))]
 
 
 def build_messages(
@@ -573,7 +795,11 @@ def build_messages(
 
 
 def clean_items(raw: Any, channel: str) -> list[dict[str, Any]]:
-    items = [x for x in (raw if isinstance(raw, list) else []) if isinstance(x, dict) and x.get("headline")]
+    first_field = CHANNELS[channel]["fields"][0][0]
+    items = [
+        x for x in (raw if isinstance(raw, list) else [])
+        if isinstance(x, dict) and x.get("headline") and x.get(first_field)
+    ]
     items.sort(key=lambda x: x.get("priority") != "high")  # stable: high first
     return items[:MAX_PER_CHANNEL]
 
@@ -602,11 +828,10 @@ def slack_call(method: str, token: str, *, payload: dict[str, Any] | None = None
 
 
 def resolve_channels(token: str) -> dict[str, str]:
-    """Map #sales/#product/#marketing (or env overrides) to channel IDs."""
+    """Map channel names (or env overrides) to IDs. Channels that cannot be found are skipped with a warning."""
     wanted = {key: os.environ.get(cfg["env"], cfg["default"]).lstrip("#") for key, cfg in CHANNELS.items()}
     resolved: dict[str, str] = {}
-    # Anything that already looks like an ID (C... / G...) is used as-is.
-    for key, val in wanted.items():
+    for key, val in wanted.items():  # anything that already looks like an ID is used as-is
         if re.fullmatch(r"[CG][A-Z0-9]{8,}", val):
             resolved[key] = val
     if len(resolved) == len(wanted):
@@ -629,12 +854,10 @@ def resolve_channels(token: str) -> dict[str, str]:
     for key, val in wanted.items():
         if key in resolved:
             continue
-        if val not in by_name:
-            raise RuntimeError(
-                f"Slack channel '#{val}' not found. Create it, run /invite @YourBotName there, "
-                "and make sure the bot has the channels:read and groups:read scopes."
-            )
-        resolved[key] = by_name[val]
+        if val in by_name:
+            resolved[key] = by_name[val]
+        else:
+            log(f"ERROR: Slack channel '#{val}' not found. Create it and run /invite @YourBotName there.")
     return resolved
 
 
@@ -692,6 +915,10 @@ def main() -> int:
     for key, chan_items in per_channel.items():
         if not chan_items:
             log(f"#{key}: nothing to post, skipping")
+            continue
+        if key not in channel_ids:
+            log(f"#{key}: channel not found, skipping {len(chan_items)} items")
+            failed += 1
             continue
         for message in build_messages(key, chan_items, pulse, today, len(items), id_map):
             if post_message(token, channel_ids[key], message):
