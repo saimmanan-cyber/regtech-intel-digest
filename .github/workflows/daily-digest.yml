@@ -1,0 +1,71 @@
+name: Daily RegTech Competitor Intel
+
+on:
+  schedule:
+    # 08:00 Asia/Karachi (PKT = UTC+5)
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+    inputs:
+      ignore_state:
+        description: "Ignore state.json (recommended when manually testing)"
+        required: false
+        default: true
+        type: boolean
+
+concurrency:
+  group: regtech-intel-digest
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  run-digest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run RegTech Intel Digest v2.2
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          IGNORE_STATE: ${{ inputs.ignore_state || 'false' }}
+          GEMINI_MODEL: ${{ vars.GEMINI_MODEL || 'gemini-3.8-flash' }}
+          GEMINI_FALLBACK_MODEL: ${{ vars.GEMINI_FALLBACK_MODEL || 'gemini-3.5-flash-lite' }}
+          SLACK_CHANNEL_SALES: ${{ vars.SLACK_CHANNEL_SALES || 'sales' }}
+          SLACK_CHANNEL_PRODUCT: ${{ vars.SLACK_CHANNEL_PRODUCT || 'product' }}
+          SLACK_CHANNEL_MARKETING: ${{ vars.SLACK_CHANNEL_MARKETING || 'marketing' }}
+          SLACK_CHANNEL_HR: ${{ vars.SLACK_CHANNEL_HR || 'hr' }}
+          SLACK_CHANNEL_DEV: ${{ vars.SLACK_CHANNEL_DEV || 'dev' }}
+          SLACK_CHANNEL_COMPLIANCE: ${{ vars.SLACK_CHANNEL_COMPLIANCE || 'compliance' }}
+          SLACK_CHANNEL_FINANCE: ${{ vars.SLACK_CHANNEL_FINANCE || 'finance' }}
+          ARXIV_CONTACT: ${{ vars.ARXIV_CONTACT || 'noreply@example.com' }}
+        run: python digest.py
+
+      - name: Commit updated state.json without merge conflicts
+        run: |
+          if [ -f state.json ]; then
+            cp state.json /tmp/state_updated.json
+            git fetch origin main
+            git reset --hard origin/main
+            cp /tmp/state_updated.json state.json
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add state.json
+            if ! git diff --staged --quiet; then
+              git commit -m "chore: update state.json [skip ci]"
+              git push origin HEAD:main
+            fi
+          fi
